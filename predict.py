@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""先定位风机机舱顶面，再在原图 ROI 内定位尾部大开口。"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from contextlib import closing, nullcontext
+from pathlib import Path
+from time import perf_counter
+
+import cv2
+import numpy as np
+
+import layout
+import video_input
+
+
+PROJECT = Path(__file__).resolve().parent
+IMGSZ = 960
+IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif', '.webp'}
+
+
+def load_hatch(max_side=1600, *, backend='cpu'):
+    if backend not in ('cpu', 'cuda'):
+        raise ValueError(f'无效的布局后端：{backend}')
+    cuda_pixels = layout.CudaCandidatePixels() if backend == 'cuda' else None
+
+    def detect(image, *, frame_shape=None):
+        result = layout.detect(image, max_side, cuda_pixels=cuda_pixels)[0]
+        if frame_shape is None or result['status'] != 'not_detected':
+            return result
+
+        # 裁剪会改变候选小窗的采样尺度。布局法未检出时，在同一 ROI 上用
+        # 全图候选搜索的采样比例再试一次，角点拟合仍使用原始 ROI 像素。
+        roi_side = max(image.shape[:2])
+        frame_scale = min(1., max_side / max(frame_shape))
+        comparable_side = max(32, round(roi_side * frame_scale))
+        if comparable_side >= min(roi_side, max_side):
+            return result
+        retry = layout.detect(image, comparable_side, cuda_pixels=cuda_pixels)[0]
+        if retry['status'] == 'detected':
+            return {**retry, 'search_max_side': comparable_side}
+        return result
+
+    return detect
+
+
+def read_image(path):
+    image = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+    if image is None:
+        raise ValueError(f'无法读取图片：{path}')
+    return image
+
+
+class RoofLocator:
+    def __init__(self, weights, device='0', confidence=.25):
+        import tensorrt  # 在 Ultralytics 加载引擎前检查依赖。
+        import torch
+        from ultralytics import YOLO
+        from ultralytics.models.yolo.obb.predict import OBBPredictor
+
+        weights = Path(weights).expanduser().resolve()
+        if not weights.is_file() or weights.suffix.lower() != '.engine':
+            raise ValueError(f'请选择由 export_engine.py 构建的本机 .engine 文件：{weights}')
+        if not torch.cuda.is_available():
+            raise RuntimeError('PyTorch 未发现可用的 CUDA 设备')
+        if cv2.cuda.getCudaEnabledDeviceCount() < 1 or not hasattr(cv2.cuda, 'resize'):
+            raise RuntimeError(f'当前 OpenCV 缺少 CUDA resize：{cv2.__file__}。请用 ./run.sh 启动')
+        if not device.isdecimal() or int(device) >= torch.cuda.device_count():
+            raise ValueError(f'不可用的 CUDA 设备编号：{device}')
+        torch_device = torch.device('cuda', int(device))
+        torch.cuda.set_device(torch_device)
+
+        class CudaOBBPredictor(OBBPredictor):
+            def setup_model(self, model, verbose=True):
+                super().setup_model(model, verbose)
+                if (not self.model.engine or self.model.dynamic
+                        or self.model.names != {0: 'nacelle_roof'}
+                        or tuple(self.model.bindings['images'].shape) != (1, 3, IMGSZ, IMGSZ)):
+                    raise ValueError('请选择本项目导出的单类 nacelle_roof、960×960 TensorRT 引擎')
+                cv2.cuda.setDevice(self.device.index)
+                self.gpu_input = cv2.cuda_GpuMat()
+                self.gpu_scaled = cv2.cuda_GpuMat()
+                self.cuda_resizes = 0
+
+            def pre_transform(self, images):
+                transformed = []
+                for image in images:
+                    height, width = image.shape[:2]
+                    ratio = min(IMGSZ / height, IMGSZ / width)
+                    size = (max(1, round(width * ratio)), max(1, round(height * ratio)))
+                    if (width, height) != size:
+                        self.gpu_input.upload(image)
+                        self.gpu_scaled = cv2.cuda.resize(
+                            self.gpu_input, size, dst=self.gpu_scaled, interpolation=cv2.INTER_LINEAR)
+                        image = self.gpu_scaled.download()
+                        self.cuda_resizes += 1
+                    dw, dh = IMGSZ - size[0], IMGSZ - size[1]
+                    left, top = dw // 2, dh // 2
+                    transformed.append(cv2.copyMakeBorder(
+                        image, top, dh - top, left, dw - left,
+                        cv2.BORDER_CONSTANT, value=(114, 114, 114)))
+                return transformed
+
+        self.model = YOLO(str(weights), task='obb')
+        self.options = dict(imgsz=IMGSZ, device=torch_device, conf=confidence, classes=[0], rect=False,
+                            max_det=1, verbose=False, save=False, predictor=CudaOBBPredictor)
+        self.last_speed = {}
+        self.tensorrt_version = tensorrt.__version__
+
+    def __call__(self, image):
+        prediction = self.model.predict(image, **self.options)[0]
+        self.last_speed = prediction.speed
+        obb = prediction.obb
+        if obb is None or len(obb) == 0:
+            return None
+        index = int(obb.conf.argmax().item())
+        return obb.xyxyxyxy[index].cpu().numpy(), float(obb.conf[index].item())
+
+
+def roi_bounds(points, image_shape, padding):
+    height, width = image_shape[:2]
+    if points.shape != (4, 2) or not np.isfinite(points).all():
+        return None
+    lower, upper = points.min(axis=0), points.max(axis=0)
+    extent = upper - lower
+    if np.any(extent < 2) or abs(cv2.contourArea(points.astype(np.float32))) < 4:
+        return None
+    limit = [width, height]
+    x1, y1 = np.clip(np.floor(lower - extent * padding), 0, limit).astype(int).tolist()
+    x2, y2 = np.clip(np.ceil(upper + extent * padding) + 1, 0, limit).astype(int).tolist()
+    if min(x2 - x1, y2 - y1) < 2:
+        return None
+    return x1, y1, x2, y2
+
+
+def detect_frame(image, locate_roof, detect_hatch, padding=.10):
+    """返回机舱框、ROI 和窗口结果，所有位置均为原图像素。"""
+    result = {'status': 'not_detected', 'reason': 'nacelle_not_detected',
+              'nacelle': None, 'roi_xywh': None, 'detection': None}
+    roof = locate_roof(image)
+    if roof is None:
+        return result
+    points, confidence = roof
+    points = np.asarray(points, dtype=np.float64)
+    bounds = roi_bounds(points, image.shape, padding)
+    if bounds is None:
+        result['reason'] = 'invalid_nacelle_roi'
+        return result
+
+    x1, y1, x2, y2 = bounds
+    result['nacelle'] = {'corners_xy': points.round(2).tolist(), 'confidence': round(confidence, 6)}
+    result['roi_xywh'] = [x1, y1, x2 - x1, y2 - y1]
+    hatch = detect_hatch(image[y1:y2, x1:x2], frame_shape=image.shape[:2])
+    result['status'] = hatch['status']
+    result['reason'] = hatch.get('reason', 'ok')
+    if 'search_max_side' in hatch:
+        result['window_retry_max_side'] = hatch['search_max_side']
+    if hatch['detection'] is None:
+        return result
+
+    detection = hatch['detection'].copy()
+    origin = np.array([x1, y1])
+    for field in ('corners_xy', 'center_xy', 'support_window_boxes'):
+        if field in detection:
+            detection[field] = (np.asarray(detection[field]) + origin).round(2).tolist()
+    x, y, width, height = detection['bbox_xywh']
+    detection['bbox_xywh'] = [x + x1, y + y1, width, height]
+    result['detection'] = detection
+    return result
+
+
+class FrameDetector:
+    """在同一个推理线程内复用，输入原始 H×W×3 uint8 BGR 图像。"""
+
+    def __init__(self, weights, *, device='0', confidence=.25, roi_padding=.10, max_side=1600,
+                 layout_backend='cpu'):
+        self.locate = RoofLocator(weights, device, confidence)
+        self.hatch = load_hatch(max_side, backend=layout_backend)
+        self.roi_padding = roi_padding
+        self.last_timing_ms = {}
+
+    def detect(self, frame_bgr):
+        if (not isinstance(frame_bgr, np.ndarray) or frame_bgr.dtype != np.uint8
+                or frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3 or not frame_bgr.size):
+            raise ValueError('输入须为非空 H×W×3 uint8 BGR 图像')
+        start = perf_counter()
+        result = detect_frame(frame_bgr, self.locate, self.hatch, self.roi_padding)
+        self.last_timing_ms = {name: round(value, 3) for name, value in self.locate.last_speed.items()}
+        self.last_timing_ms['total'] = round((perf_counter() - start) * 1000, 3)
+        return result
+
+
+def annotate(image, result):
+    overlay = image.copy()
+    thickness = max(2, round(max(image.shape[:2]) / 650))
+    if result['nacelle']:
+        points = np.rint(result['nacelle']['corners_xy']).astype(np.int32)
+        cv2.polylines(overlay, [points], True, (0, 0, 255), thickness, cv2.LINE_AA)
+    if result['detection']:
+        points = np.rint(result['detection']['corners_xy']).astype(np.int32)
+        cv2.polylines(overlay, [points], True, (0, 230, 255), max(1, thickness - 1), cv2.LINE_AA)
+        for point in points:
+            cv2.circle(overlay, tuple(point), thickness, (0, 230, 255), -1, cv2.LINE_AA)
+    return overlay
+
+
+def record_frame(frame_id, frame, detector, log, image_name=None):
+    result = detector.detect(frame)
+    record = {'frame_id': frame_id, 'image_size_wh': list(frame.shape[1::-1]),
+              'method': 'layout', **result, 'timing_ms': detector.last_timing_ms}
+    if image_name is not None:
+        record['source_image'] = image_name
+    if log is not None:
+        log.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + '\n')
+    return record
+
+
+def run_images(images, detector, args, log):
+    if args.output_dir is None:
+        runs = PROJECT / 'runs'
+        runs.mkdir(exist_ok=True)
+        output = Path(tempfile.mkdtemp(prefix='predict-', dir=runs))
+    else:
+        output = args.output_dir.expanduser().resolve()
+        output.mkdir(parents=True, exist_ok=True)
+    for index, path in enumerate(images):
+        frame = read_image(path)
+        result = record_frame(index, frame, detector, log, str(path))
+        ok, encoded = cv2.imencode('.png', annotate(frame, result))
+        if not ok:
+            raise RuntimeError(f'无法编码结果：{path}')
+        target = output / f'{path.name}.annotated.png'
+        with target.open('xb') as file:
+            file.write(encoded.tobytes())
+        print(f'{target}  机舱={result["nacelle"] is not None}  窗口={result["status"]}')
+
+
+def run_stream(source, live, detector, args, log):
+    count = roofs = windows = 0
+    window_open = False
+    try:
+        with closing(video_input.latest_frames(source, live=live)) as frames:
+            for entry in frames:
+                if entry is not None:
+                    frame_id, frame = entry
+                    result = record_frame(frame_id, frame, detector, log)
+                    count += 1
+                    roofs += result['nacelle'] is not None
+                    windows += result['status'] == 'detected'
+                    if not args.no_display:
+                        if not window_open:
+                            cv2.namedWindow(video_input.WINDOW, cv2.WINDOW_NORMAL)
+                            height, width = frame.shape[:2]
+                            scale = min(1, 1280 / width, 720 / height)
+                            cv2.resizeWindow(video_input.WINDOW, max(1, round(width * scale)),
+                                             max(1, round(height * scale)))
+                            window_open = True
+                        cv2.imshow(video_input.WINDOW, annotate(frame, result))
+                if window_open and video_input.should_stop():
+                    break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if window_open:
+            cv2.destroyAllWindows()
+    print(f'处理 {count} 帧，机舱检出 {roofs} 帧，窗口检出 {windows} 帧')
+
+
+def export_video(source, target, detector, log):
+    ffmpeg = shutil.which('ffmpeg')
+    if ffmpeg is None:
+        raise RuntimeError('保存 MP4 需要 FFmpeg')
+    if target.exists():
+        raise FileExistsError(f'输出视频已存在：{target}')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    capture = cv2.VideoCapture(source)
+    count = roofs = windows = 0
+    try:
+        ok, frame = capture.read()
+        if not ok or frame is None:
+            raise RuntimeError(f'没有读到视频帧：{source}')
+        height, width = frame.shape[:2]
+        fps = capture.get(cv2.CAP_PROP_FPS)
+        fps = fps if math.isfinite(fps) and fps > 0 else 30
+        total = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+        expected = f'/{round(total)}' if math.isfinite(total) and total > 0 else ''
+        with tempfile.TemporaryDirectory(prefix='.fc100-video-', dir=target.parent) as directory:
+            interim = Path(directory) / target.name
+            command = [
+                ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin',
+                '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-video_size', f'{width}x{height}',
+                '-framerate', f'{fps:.12g}', '-i', 'pipe:0', '-i', source,
+                '-map', '0:v:0', '-map', '1:a:0?', '-c:a', 'aac',
+                '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-pix_fmt', 'yuv420p',
+                '-c:v', 'libx264', '-threads', '4', '-preset', 'veryfast', '-crf', '19',
+                '-movflags', '+faststart', str(interim),
+            ]
+            with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
+                assert encoder.stdin is not None
+                with encoder.stdin as pipe:
+                    while ok and frame is not None:
+                        if frame.shape[:2] != (height, width):
+                            raise RuntimeError('输入视频中途改变了分辨率')
+                        result = record_frame(count, frame, detector, log)
+                        pipe.write(memoryview(annotate(frame, result)).cast('B'))
+                        count += 1
+                        roofs += result['nacelle'] is not None
+                        windows += result['status'] == 'detected'
+                        if count % 300 == 0:
+                            print(f'已处理 {count}{expected} 帧', flush=True)
+                        ok, frame = capture.read()
+                if encoder.wait() != 0:
+                    raise RuntimeError('FFmpeg 视频编码失败')
+            # 完整编码后才发布文件，且不覆盖已经存在的结果。
+            os.link(interim, target)
+    finally:
+        capture.release()
+    print(f'已保存 {target}，共 {count} 帧，机舱检出 {roofs} 帧，窗口检出 {windows} 帧')
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--weights', type=Path, required=True, help='本机生成的 TensorRT .engine')
+    parser.add_argument('--input', required=True, help='图片、图片目录、视频、摄像头编号或视频流 URL')
+    parser.add_argument('--device', default='0')
+    parser.add_argument('--conf', type=float, default=.25)
+    parser.add_argument('--roi-padding', type=float, default=.10)
+    parser.add_argument('--max-side', type=int, default=1600, help='窗口算法候选搜索最长边')
+    parser.add_argument('--layout-backend', choices=('cpu', 'cuda'), default='cpu',
+                        help='4+1 候选图像运算的后端，轮廓和几何拟合使用 CPU')
+    parser.add_argument('--output-dir', type=Path, help='标注图片输出目录')
+    parser.add_argument('--output-video', type=Path, help='逐帧处理本地录像并保存标注 MP4')
+    parser.add_argument('--jsonl', type=Path, help='每个已处理帧的结果，文件须尚不存在')
+    parser.add_argument('--no-display', action='store_true', help='关闭视频预览')
+    args = parser.parse_args()
+    if args.max_side < 512:
+        parser.error('max-side 须至少为 512')
+    if not 0 < args.conf <= 1 or not 0 <= args.roi_padding <= 1:
+        parser.error('conf 须在 (0, 1]，roi-padding 须在 [0, 1]')
+
+    images, live, source = [], True, args.input
+    if source.isdecimal():
+        source = int(source)
+    elif '://' not in source:
+        path = Path(source).expanduser().resolve()
+        if path.is_dir():
+            images = [p for p in sorted(path.iterdir()) if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS]
+            if not images:
+                parser.error(f'目录内没有支持的图片：{path}')
+        elif path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
+            images = [path]
+        elif path.is_char_device() or path.is_file():
+            source, live = str(path), path.is_char_device()
+        else:
+            parser.error(f'找不到输入：{path}')
+    output_video = args.output_video.expanduser().resolve() if args.output_video is not None else None
+    if output_video is not None:
+        if images or live:
+            parser.error('--output-video 用于本地视频文件')
+        if output_video.suffix.lower() != '.mp4' or output_video.exists():
+            parser.error('--output-video 须指定尚不存在的 MP4 路径')
+    if not images:
+        if args.output_dir is not None:
+            parser.error('--output-dir 用于图片，视频可使用 --output-video')
+        if output_video is None and not args.no_display and sys.platform.startswith('linux') and not (
+            os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')
+        ):
+            parser.error('当前没有图形会话，请使用 --no-display')
+
+    try:
+        start = perf_counter()
+        detector = FrameDetector(args.weights, device=args.device, confidence=args.conf,
+                                 roi_padding=args.roi_padding, max_side=args.max_side,
+                                 layout_backend=args.layout_backend)
+        if args.jsonl is not None:
+            path = args.jsonl.expanduser().resolve()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            log_context = path.open('x', encoding='utf-8', buffering=1)
+        else:
+            log_context = nullcontext()
+        with log_context as log:
+            if images:
+                run_images(images, detector, args, log)
+            elif output_video is not None:
+                export_video(source, output_video, detector, log)
+            else:
+                run_stream(source, live, detector, args, log)
+        predictor = detector.locate.model.predictor
+        if predictor is not None:
+            print(f'OpenCV {cv2.__version__} CUDA resize {predictor.cuda_resizes} 次，'
+                  f'TensorRT {detector.locate.tensorrt_version}，布局后端 {args.layout_backend}，'
+                  f'总耗时 {perf_counter() - start:.2f} 秒')
+    except (OSError, ImportError, RuntimeError, ValueError, cv2.error) as error:
+        print(f'运行失败：{error}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
