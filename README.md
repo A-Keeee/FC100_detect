@@ -10,6 +10,7 @@ OpenCV CUDA 负责 OBB 输入缩放。默认配置下，补边、4+1 布局、�
 | --- | --- |
 | `predict.py` | 图片、视频、相机流入口，提供 `FrameDetector` |
 | `layout.py`、`video_input.py` | 4+1 布局与最新帧取流 |
+| `window_pnp.py`、`camera_pnp.yaml` | 大窗中心 PnP 定位与相机标定参数 |
 | `export_engine.py` | 从 `models/best.pt` 导出目标设备的 TensorRT 引擎及 ONNX |
 | `tools/build_opencv.sh`、`run.sh` | 编译并加载本项目专用的 OpenCV CUDA |
 | `models/`、`examples/test2.png` | 原始权重、导出模型与用于自检的样图 |
@@ -126,6 +127,21 @@ def process_bgr_frame(frame_bgr):
 
 本机在同一个 OBB ROI 上交替计时。`test2.png` 的 ROI 为 `257×117`，布局阶段中位数为 CPU `4.25 ms`、CUDA `4.49 ms`。18 张留出帧的机舱 ROI 中位数为 CPU `7.28 ms`、CUDA `7.72 ms`。两个后端在 22 张留出帧上的命中、检出状态和大窗角点一致。默认使用耗时较低的 CPU 后端。
 
+### 大窗中心相对机体的位置
+
+在原推理命令中加入 `--pnp-config camera_pnp.yaml` 启用 PnP。用大窗四角的原始像素坐标、相机内参和畸变参数求解边长 `0.50 m` 的正方形，其三维原点在窗口中心。坐标会叠加到标注图和实时预览。图片模式也会在终端打印 PnP 结果。Python 接口可用 `FrameDetector(..., pnp_config='camera_pnp.yaml')`。
+
+```bash
+./run.sh predict.py --weights models/nacelle_roof_fp16.engine \
+  --input '../风机机舱/test1.mp4' --pnp-config camera_pnp.yaml
+```
+
+需要留档时，可额外加 `--jsonl runs/新文件名.jsonl`。JSONL 每行对应一个已处理帧，记录检测状态、四角、FRD 坐标和耗时。选择尚未存在的日志路径即可保留历次运行结果。
+
+`pnp.xyz_body_frd_m` 按 **机头正前方、机身正右侧、垂直机腹向下** 的顺序给出大窗中心相对机体几何中心的 `[x, y, z]`，单位为米。机体下方的点具有正 Z。相机光学中心的 FRD 安装坐标为 `[290.15, 0, 250.78]` mm。镜头正朝下、原始画面上边朝机头时，设 `pnp.xyz_camera_m = [Xc, Yc, Zc]`，则机体输出为 `[0.29015 - Yc, Xc, 0.25078 + Zc]`。预览左上角标为 `BODY FRD (m)`。
+
+标定对应 `2560×1440` 原始畸变图。输入分辨率不同会返回 `image_size_mismatch`，坐标为 `null`。裁切、旋转或去畸变后的图像需配置与其像素坐标对应的内外参和分辨率。`pnp.reprojection_rmse_px` 给出四角重投影误差。无大窗及求解失败也会给出相应的 `pnp.reason`。早期构建的 OpenCV 需要重跑 `tools/build_opencv.sh` 增加 `calib3d`。 [OpenCV PnP](https://docs.opencv.org/4.13.0/d5/d1f/calib3d_solvePnP.html)
+
 ## 输出约定
 
 - `frame_id` 从 0 开始，`image_size_wh` 是输入画面的宽、高。`method` 为 `layout`。
@@ -140,7 +156,7 @@ def process_bgr_frame(frame_bgr):
 - **导入时提示 `GLIBCXX_3.4.30`。** 本机 Conda 的 C++ 运行库较旧。已在本机 OpenCV 安装目录的 `libstdcxx.path` 记录编译器配套的系统库。复现时可运行 `export FC100_CXX_RUNTIME="$(g++ -print-file-name=libstdc++.so.6)"`，再验证 `cv2`、PyTorch 和 TensorRT 均可导入。这个设置只随 `run.sh` 启动生效。
 - **引擎加载失败。** 确认生成和运行引擎使用同一套 TensorRT 与 GPU，使用 `export_engine.py` 重新生成。出现构建内存不足时可将 `--workspace` 调低并重新构建。
 - **取流没有图像。** 用 FFmpeg 或 OpenCV 单独试读 URL。USB 相机检查设备节点、访问权限和占用情况。网络输入断开或读超时后程序会退出并报告原因。
-- **预览不可用。** 若 OpenCV 构建信息显示 `GUI: NONE`，加 `--no-display`。本机验证使用文件输出。
+- **预览不可用。** 若 OpenCV 构建信息显示 `GUI: NONE`，程序会使用 `ffplay` 打开预览窗口。无桌面会话可加 `--no-display`。
 
 ## 本机验收记录
 

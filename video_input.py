@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import math
-from contextlib import closing
+import shutil
+import subprocess
+from contextlib import closing, suppress
 from threading import Condition, Event, Thread
 from time import monotonic
 
 import cv2
-
 
 
 WINDOW = 'FC100 Hatch Stream'
@@ -105,13 +106,72 @@ def latest_frames(source: int | str, *, live: bool):
         worker.join(timeout=1)
 
 
-def should_stop() -> bool:
-    if (cv2.waitKey(1) & 0xFF) in (ord('q'), ord('Q'), 27):
-        return True
-    try:
-        visible = cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE)
-        if visible >= 0:
-            return visible == 0
-        return cv2.getWindowImageRect(WINDOW)[2] <= 0
-    except cv2.error:
-        return True
+class Preview:
+    """预览已标注的画面，缺少 OpenCV 图形后端时使用 FFplay。"""
+
+    def __init__(self):
+        self.ffplay = None
+        self.window_open = False
+        self.player = None
+        self.size = None
+        if not cv2.currentUIFramework():
+            self.ffplay = shutil.which('ffplay')
+            if self.ffplay is None:
+                raise RuntimeError('当前 OpenCV 无图形后端，请安装 FFplay 或使用 --no-display / --output-video')
+
+    def show(self, frame):
+        if self.size is None:
+            height, width = frame.shape[:2]
+            scale = min(1, 1280 / width, 720 / height)
+            self.size = (max(1, round(width * scale)), max(1, round(height * scale)))
+            if self.ffplay is not None:
+                width, height = self.size
+                self.player = subprocess.Popen([
+                    self.ffplay, '-hide_banner', '-loglevel', 'error', '-autoexit',
+                    '-window_title', WINDOW, '-framedrop', '-sync', 'ext',
+                    '-f', 'rawvideo', '-pixel_format', 'bgr24', '-video_size', f'{width}x{height}',
+                    '-framerate', '30', '-probesize', '32', '-i', 'pipe:0',
+                ], stdin=subprocess.PIPE)
+                print('使用 FFplay 预览，按 Q 或 Esc 退出', flush=True)
+            else:
+                cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+                cv2.resizeWindow(WINDOW, *self.size)
+                self.window_open = True
+
+        if self.player is not None:
+            preview_frame = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
+            # 用户关闭播放器时，下一次写入可能先于进程状态更新。
+            with suppress(BrokenPipeError):
+                self.player.stdin.write(memoryview(preview_frame).cast('B'))
+        else:
+            cv2.imshow(WINDOW, frame)
+
+    def should_stop(self):
+        if self.player is not None:
+            status = self.player.poll()
+            if status not in (None, 0):
+                raise RuntimeError(f'FFplay 预览退出（退出码 {status}）')
+            return status == 0
+        if not self.window_open:
+            return False
+        if (cv2.waitKey(1) & 0xFF) in (ord('q'), ord('Q'), 27):
+            return True
+        try:
+            visible = cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE)
+            if visible >= 0:
+                return visible == 0
+            return cv2.getWindowImageRect(WINDOW)[2] <= 0
+        except cv2.error:
+            return True
+
+    def close(self):
+        if self.window_open:
+            cv2.destroyAllWindows()
+        if self.player is not None:
+            with suppress(BrokenPipeError):
+                self.player.stdin.close()
+            try:
+                self.player.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.player.kill()
+                self.player.wait()

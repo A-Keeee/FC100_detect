@@ -25,7 +25,7 @@ cmake -S "$work/opencv" -B "$work/opencv-build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" \
     -DCMAKE_INSTALL_LIBDIR=lib \
     -DOPENCV_EXTRA_MODULES_PATH="$work/opencv_contrib/modules" \
-    -DBUILD_LIST=core,imgproc,imgcodecs,videoio,highgui,cudev,cudaarithm,cudaimgproc,cudawarping,python3 \
+    -DBUILD_LIST=calib3d,core,imgproc,imgcodecs,videoio,highgui,cudev,cudaarithm,cudaimgproc,cudawarping,python3 \
     -DBUILD_opencv_python3=ON -DPYTHON3_EXECUTABLE="$python_bin" \
     -DOPENCV_PYTHON3_INSTALL_PATH="$prefix/python" \
     -DWITH_CUDA=ON -DCUDA_TOOLKIT_ROOT_DIR="$cuda_home" \

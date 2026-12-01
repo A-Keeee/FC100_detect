@@ -180,7 +180,12 @@ class FrameDetector:
     """在同一个推理线程内复用，输入原始 H×W×3 uint8 BGR 图像。"""
 
     def __init__(self, weights, *, device='0', confidence=.25, roi_padding=.10, max_side=1600,
-                 layout_backend='cpu'):
+                 layout_backend='cpu', pnp_config=None):
+        self.pnp = None
+        if pnp_config is not None:
+            from window_pnp import WindowPnP
+
+            self.pnp = WindowPnP(pnp_config)
         self.locate = RoofLocator(weights, device, confidence)
         self.hatch = load_hatch(max_side, backend=layout_backend)
         self.roi_padding = roi_padding
@@ -192,6 +197,10 @@ class FrameDetector:
             raise ValueError('输入须为非空 H×W×3 uint8 BGR 图像')
         start = perf_counter()
         result = detect_frame(frame_bgr, self.locate, self.hatch, self.roi_padding)
+        if self.pnp is not None:
+            window = result['detection']
+            corners = window['corners_xy'] if window is not None else None
+            result['pnp'] = self.pnp.estimate(corners, frame_bgr.shape[1::-1])
         self.last_timing_ms = {name: round(value, 3) for name, value in self.locate.last_speed.items()}
         self.last_timing_ms['total'] = round((perf_counter() - start) * 1000, 3)
         return result
@@ -208,6 +217,28 @@ def annotate(image, result):
         cv2.polylines(overlay, [points], True, (0, 230, 255), max(1, thickness - 1), cv2.LINE_AA)
         for point in points:
             cv2.circle(overlay, tuple(point), thickness, (0, 230, 255), -1, cv2.LINE_AA)
+    pnp = result.get('pnp')
+    if pnp is not None:
+        xyz = pnp['xyz_body_frd_m']
+        if xyz is not None:
+            x, y, z = xyz
+            detail = f'X {x:+.2f}   Y {y:+.2f}   Z {z:+.2f}'
+        else:
+            detail = {'window_not_detected': 'Window not detected',
+                      'image_size_mismatch': 'Calibration size mismatch'}.get(pnp['reason'], 'PnP unavailable')
+        height, width = overlay.shape[:2]
+        scale = max(.35, min(width / 1400, height / 770))
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        weight = max(1, round(scale * 2))
+        padding = max(4, round(scale * 10))
+        line_height = round(scale * 34)
+        title = 'BODY FRD (m)'
+        text_width = max(cv2.getTextSize(line, font, scale, weight)[0][0] for line in (title, detail))
+        cv2.rectangle(overlay, (padding, padding), (3 * padding + text_width, 3 * padding + 2 * line_height),
+                      (26, 24, 22), cv2.FILLED)
+        for row, (line, color) in enumerate(((title, (0, 230, 255)), (detail, (245, 245, 245))), start=1):
+            cv2.putText(overlay, line, (2 * padding, 2 * padding + row * line_height),
+                        font, scale, color, weight, cv2.LINE_AA)
     return overlay
 
 
@@ -240,11 +271,13 @@ def run_images(images, detector, args, log):
         with target.open('xb') as file:
             file.write(encoded.tobytes())
         print(f'{target}  机舱={result["nacelle"] is not None}  窗口={result["status"]}')
+        if 'pnp' in result:
+            print(json.dumps({'pnp': result['pnp']}, ensure_ascii=False, allow_nan=False))
 
 
 def run_stream(source, live, detector, args, log):
     count = roofs = windows = 0
-    window_open = False
+    preview = None if args.no_display else video_input.Preview()
     try:
         with closing(video_input.latest_frames(source, live=live)) as frames:
             for entry in frames:
@@ -254,22 +287,15 @@ def run_stream(source, live, detector, args, log):
                     count += 1
                     roofs += result['nacelle'] is not None
                     windows += result['status'] == 'detected'
-                    if not args.no_display:
-                        if not window_open:
-                            cv2.namedWindow(video_input.WINDOW, cv2.WINDOW_NORMAL)
-                            height, width = frame.shape[:2]
-                            scale = min(1, 1280 / width, 720 / height)
-                            cv2.resizeWindow(video_input.WINDOW, max(1, round(width * scale)),
-                                             max(1, round(height * scale)))
-                            window_open = True
-                        cv2.imshow(video_input.WINDOW, annotate(frame, result))
-                if window_open and video_input.should_stop():
+                    if preview is not None:
+                        preview.show(annotate(frame, result))
+                if preview is not None and preview.should_stop():
                     break
     except KeyboardInterrupt:
         pass
     finally:
-        if window_open:
-            cv2.destroyAllWindows()
+        if preview is not None:
+            preview.close()
     print(f'处理 {count} 帧，机舱检出 {roofs} 帧，窗口检出 {windows} 帧')
 
 
@@ -335,6 +361,7 @@ def main() -> int:
     parser.add_argument('--max-side', type=int, default=1600, help='窗口算法候选搜索最长边')
     parser.add_argument('--layout-backend', choices=('cpu', 'cuda'), default='cpu',
                         help='4+1 候选图像运算的后端，轮廓和几何拟合使用 CPU')
+    parser.add_argument('--pnp-config', type=Path, help='启用大窗相对机体定位并读取相机 YAML')
     parser.add_argument('--output-dir', type=Path, help='标注图片输出目录')
     parser.add_argument('--output-video', type=Path, help='逐帧处理本地录像并保存标注 MP4')
     parser.add_argument('--jsonl', type=Path, help='每个已处理帧的结果，文件须尚不存在')
@@ -378,11 +405,14 @@ def main() -> int:
         start = perf_counter()
         detector = FrameDetector(args.weights, device=args.device, confidence=args.conf,
                                  roi_padding=args.roi_padding, max_side=args.max_side,
-                                 layout_backend=args.layout_backend)
+                                 layout_backend=args.layout_backend, pnp_config=args.pnp_config)
         if args.jsonl is not None:
             path = args.jsonl.expanduser().resolve()
             path.parent.mkdir(parents=True, exist_ok=True)
-            log_context = path.open('x', encoding='utf-8', buffering=1)
+            try:
+                log_context = path.open('x', encoding='utf-8', buffering=1)
+            except FileExistsError as error:
+                raise FileExistsError(f'JSONL 已存在，请给 --jsonl 指定新文件名：{path}') from error
         else:
             log_context = nullcontext()
         with log_context as log:
