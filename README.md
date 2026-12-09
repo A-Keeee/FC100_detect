@@ -10,7 +10,7 @@ OpenCV CUDA 负责 OBB 输入缩放。默认配置下，补边、4+1 布局、�
 | --- | --- |
 | `predict.py` | 图片、视频、相机流入口，提供 `FrameDetector` |
 | `layout.py`、`video_input.py` | 4+1 布局与最新帧取流 |
-| `window_pnp.py`、`camera_pnp.yaml` | 大窗中心 PnP 定位与相机标定参数 |
+| `window_pnp.py`、`camera_pnp.yaml` | 机舱指定区域和大窗的三维定位、相机标定参数 |
 | `export_engine.py` | 从 `models/best.pt` 导出目标设备的 TensorRT 引擎及 ONNX |
 | `tools/build_opencv.sh`、`run.sh` | 编译并加载本项目专用的 OpenCV CUDA |
 | `models/`、`examples/test2.png` | 原始权重、导出模型与用于自检的样图 |
@@ -127,20 +127,34 @@ def process_bgr_frame(frame_bgr):
 
 本机在同一个 OBB ROI 上交替计时。`test2.png` 的 ROI 为 `257×117`，布局阶段中位数为 CPU `4.25 ms`、CUDA `4.49 ms`。18 张留出帧的机舱 ROI 中位数为 CPU `7.28 ms`、CUDA `7.72 ms`。两个后端在 22 张留出帧上的命中、检出状态和大窗角点一致。默认使用耗时较低的 CPU 后端。
 
-### 大窗中心相对机体的位置
+### 机舱指定区域中心的三维坐标
 
-在原推理命令中加入 `--pnp-config camera_pnp.yaml` 启用 PnP。用大窗四角的原始像素坐标、相机内参和畸变参数求解边长 `0.50 m` 的正方形，其三维原点在窗口中心。坐标会叠加到标注图和实时预览。图片模式也会在终端打印 PnP 结果。Python 接口可用 `FrameDetector(..., pnp_config='camera_pnp.yaml')`。
+加入 `--pnp-config camera_pnp.yaml` 启用三维定位。大窗四角通过 `solvePnP` 给出大窗中心的相机深度，并确定机舱长轴的尾端。用顶面 OBB 四角、机舱尺寸 `9.65 × 4.45 m` 和区域比例拟合绿十字的视线。相机光轴近似垂直于顶面时，将顶面近似为通过大窗中心的等深平面，绿十字坐标由该视线与平面的交点给出。
+
+`target.region_center_uv: [0.56, 0.49]` 由参考图和顶面四角估读。`u` 从轮毂端向尾端，`v` 从上方看沿 `u` 方向的左边向右边，两个比例范围均为 `[0, 1]`。现场有实测位置时可直接更新这两个比例。两种模式的 `target.square_side_m` 均采用实物大窗边长 `0.50 m`。1:10 靶标的大窗和顶面分别填写 `0.05 m` 和 `0.965 × 0.445 m`。将 `target.mode` 设为 `window` 时直接输出大窗中心坐标。
+
+在本机启动 `test_video1.mp4` 的 1:10 回放。
 
 ```bash
+cd /home/ake/SJTU/FC100/nacelle_obb_trt_pnp
+source /home/ake/anaconda3/etc/profile.d/conda.sh
+conda activate yolo
+export FC100_CXX_RUNTIME=/usr/lib/x86_64-linux-gnu/libstdc++.so.6
+
 ./run.sh predict.py --weights models/nacelle_roof_fp16.engine \
-  --input '../风机机舱/test1.mp4' --pnp-config camera_pnp.yaml
+  --input test_video1.mp4 --pnp-config camera_pnp_test_1to10.yaml
 ```
 
-需要留档时，可额外加 `--jsonl runs/新文件名.jsonl`。JSONL 每行对应一个已处理帧，记录检测状态、四角、FRD 坐标和耗时。选择尚未存在的日志路径即可保留历次运行结果。
+无桌面会话时，加 `--no-display --jsonl "runs/test_video1_$(date +%Y%m%d_%H%M%S).jsonl"` 保存已处理帧的坐标。需要逐帧导出标注视频时，加 `--output-video "runs/test_video1_$(date +%Y%m%d_%H%M%S).mp4"`。实物输入使用 `--pnp-config camera_pnp.yaml`，并将 `--input` 改为相应的视频路径或 RTSP 地址。
 
-`pnp.xyz_body_frd_m` 按 **机头正前方、机身正右侧、垂直机腹向下** 的顺序给出大窗中心相对机体几何中心的 `[x, y, z]`，单位为米。机体下方的点具有正 Z。相机光学中心的 FRD 安装坐标为 `[290.15, 0, 250.78]` mm。镜头正朝下、原始画面上边朝机头时，设 `pnp.xyz_camera_m = [Xc, Yc, Zc]`，则机体输出为 `[0.29015 - Yc, Xc, 0.25078 + Zc]`。预览左上角标为 `BODY FRD (m)`。
+标注图及实时预览用绿十字显示区域中心，同时在 `BODY FRD (m)` 下显示黄色 `HATCH` 和绿色 `CROSS` 两行 XYZ。图片模式在终端打印两组 PnP 坐标，视频可加 `--jsonl runs/新文件名.jsonl` 逐帧保存。Python 接口通过 `FrameDetector(..., pnp_config='camera_pnp.yaml').detect(frame)['pnp']` 读取。
 
-标定对应 `2560×1440` 原始畸变图。输入分辨率不同会返回 `image_size_mismatch`，坐标为 `null`。裁切、旋转或去畸变后的图像需配置与其像素坐标对应的内外参和分辨率。`pnp.reprojection_rmse_px` 给出四角重投影误差。无大窗及求解失败也会给出相应的 `pnp.reason`。早期构建的 OpenCV 需要重跑 `tools/build_opencv.sh` 增加 `calib3d`。 [OpenCV PnP](https://docs.opencv.org/4.13.0/d5/d1f/calib3d_solvePnP.html)
+- `pnp.xyz_camera_m` 的三个分量依次为图像右、图像下、镜头前，原点在相机光心，单位为米。
+- 区域模式的 `pnp.xyz_body_frd_m` 和 `pnp.window_xyz_body_frd_m` 分别是绿十字和大窗的机体坐标。两组坐标均以机体几何中心为原点，按前、右、下的顺序排列，单位为米。当前安装外参下，相机坐标 `[Xc, Yc, Zc]` 转换为 `[0.29015 - Yc, Xc, 0.25078 + Zc]`。
+- `pnp.target_center_xy` 给出区域中心在原图上的投影。`pnp.reprojection_rmse_px` 在区域模式下是机舱 OBB 的图像拟合误差。
+- 区域模式的 `pnp.window_xyz_camera_m` 和 `pnp.window_reprojection_rmse_px` 给出大窗 PnP 的相机坐标与重投影误差。区域中心与大窗中心共用相机 Z 深度。
+
+当前配置对应 `1920×1080` 原图。只有 `pnp.status == 'ok'` 时读取坐标。输入尺寸不符、机舱框超出画面、大窗未能提供有效深度或尾端方向无法确认时均返回 `null` 坐标，详见 `pnp.reason`。相机倾角越大，等深近似的偏差可能越大。更换相机或画面模式时，使用对应的标定与安装外参。 [OpenCV 相机投影模型](https://docs.opencv.org/4.13.0/d9/d0c/group__calib3d.html)
 
 ## 输出约定
 
@@ -153,7 +167,7 @@ def process_bgr_frame(frame_bgr):
 ## 常见问题
 
 - **找不到 `cv2.cuda.resize`。** 用上面的自检确认 `cv2.__file__` 指向 CUDA 编译目录，并核对 OpenCV 与 contrib 的版本。默认 PyPI OpenCV 的 `cv2.cuda` 命名空间可能存在，实际 CUDA 算子仍需单独编译。
-- **导入时提示 `GLIBCXX_3.4.30`。** 本机 Conda 的 C++ 运行库较旧。已在本机 OpenCV 安装目录的 `libstdcxx.path` 记录编译器配套的系统库。复现时可运行 `export FC100_CXX_RUNTIME="$(g++ -print-file-name=libstdc++.so.6)"`，再验证 `cv2`、PyTorch 和 TensorRT 均可导入。这个设置只随 `run.sh` 启动生效。
+- **导入时提示 `GLIBCXX_3.4.30`。** 本机 Conda 的 C++ 运行库较旧。按启动示例设置 `FC100_CXX_RUNTIME` 后，用 `run.sh` 加载配套的系统库。OpenCV 安装目录有 `libstdcxx.path` 时，`run.sh` 也可从该文件读取库路径。
 - **引擎加载失败。** 确认生成和运行引擎使用同一套 TensorRT 与 GPU，使用 `export_engine.py` 重新生成。出现构建内存不足时可将 `--workspace` 调低并重新构建。
 - **取流没有图像。** 用 FFmpeg 或 OpenCV 单独试读 URL。USB 相机检查设备节点、访问权限和占用情况。网络输入断开或读超时后程序会退出并报告原因。
 - **预览不可用。** 若 OpenCV 构建信息显示 `GUI: NONE`，程序会使用 `ffplay` 打开预览窗口。无桌面会话可加 `--no-display`。

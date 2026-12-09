@@ -183,9 +183,9 @@ class FrameDetector:
                  layout_backend='cpu', pnp_config=None):
         self.pnp = None
         if pnp_config is not None:
-            from window_pnp import WindowPnP
+            from window_pnp import TargetPnP
 
-            self.pnp = WindowPnP(pnp_config)
+            self.pnp = TargetPnP(pnp_config)
         self.locate = RoofLocator(weights, device, confidence)
         self.hatch = load_hatch(max_side, backend=layout_backend)
         self.roi_padding = roi_padding
@@ -199,11 +199,22 @@ class FrameDetector:
         result = detect_frame(frame_bgr, self.locate, self.hatch, self.roi_padding)
         if self.pnp is not None:
             window = result['detection']
-            corners = window['corners_xy'] if window is not None else None
-            result['pnp'] = self.pnp.estimate(corners, frame_bgr.shape[1::-1])
+            window_corners = window['corners_xy'] if window is not None else None
+            image_size = frame_bgr.shape[1::-1]
+            if self.pnp.target_mode == 'nacelle_region':
+                roof = result['nacelle']
+                corners = roof['corners_xy'] if roof is not None else None
+                result['pnp'] = self.pnp.estimate(corners, image_size, window_corners_xy=window_corners)
+            else:
+                result['pnp'] = self.pnp.estimate(window_corners, image_size)
         self.last_timing_ms = {name: round(value, 3) for name, value in self.locate.last_speed.items()}
         self.last_timing_ms['total'] = round((perf_counter() - start) * 1000, 3)
         return result
+
+
+def format_xyz(xyz):
+    x, y, z = xyz
+    return f'X {x:+.2f}   Y {y:+.2f}   Z {z:+.2f}'
 
 
 def annotate(image, result):
@@ -219,24 +230,37 @@ def annotate(image, result):
             cv2.circle(overlay, tuple(point), thickness, (0, 230, 255), -1, cv2.LINE_AA)
     pnp = result.get('pnp')
     if pnp is not None:
-        xyz = pnp['xyz_body_frd_m']
-        if xyz is not None:
-            x, y, z = xyz
-            detail = f'X {x:+.2f}   Y {y:+.2f}   Z {z:+.2f}'
+        center = pnp.get('target_center_xy')
+        if center is not None:
+            point = tuple(round(value) for value in center)
+            cv2.drawMarker(overlay, point, (0, 255, 0), cv2.MARKER_CROSS, 8 * thickness, thickness, cv2.LINE_AA)
+        rows = [('BODY FRD (m)', (245, 245, 245))]
+        hatch_xyz = pnp.get('window_xyz_body_frd_m')
+        target_xyz = pnp['xyz_body_frd_m']
+        if hatch_xyz is not None:
+            rows.append((f'HATCH   {format_xyz(hatch_xyz)}', (0, 230, 255)))
+        if target_xyz is not None:
+            if pnp.get('target') == 'nacelle_region':
+                rows.append((f'CROSS   {format_xyz(target_xyz)}', (0, 255, 0)))
+            else:
+                rows.append((format_xyz(target_xyz), (245, 245, 245)))
         else:
             detail = {'window_not_detected': 'Window not detected',
+                      'nacelle_not_detected': 'Nacelle not detected',
+                      'nacelle_at_image_boundary': 'Nacelle at image boundary',
+                      'tail_direction_unavailable': 'Tail direction unavailable',
                       'image_size_mismatch': 'Calibration size mismatch'}.get(pnp['reason'], 'PnP unavailable')
+            rows.append((detail, (245, 245, 245)))
         height, width = overlay.shape[:2]
         scale = max(.35, min(width / 1400, height / 770))
         font = cv2.FONT_HERSHEY_SIMPLEX
         weight = max(1, round(scale * 2))
         padding = max(4, round(scale * 10))
         line_height = round(scale * 34)
-        title = 'BODY FRD (m)'
-        text_width = max(cv2.getTextSize(line, font, scale, weight)[0][0] for line in (title, detail))
-        cv2.rectangle(overlay, (padding, padding), (3 * padding + text_width, 3 * padding + 2 * line_height),
+        text_width = max(cv2.getTextSize(line, font, scale, weight)[0][0] for line, _ in rows)
+        cv2.rectangle(overlay, (padding, padding), (3 * padding + text_width, 3 * padding + len(rows) * line_height),
                       (26, 24, 22), cv2.FILLED)
-        for row, (line, color) in enumerate(((title, (0, 230, 255)), (detail, (245, 245, 245))), start=1):
+        for row, (line, color) in enumerate(rows, start=1):
             cv2.putText(overlay, line, (2 * padding, 2 * padding + row * line_height),
                         font, scale, color, weight, cv2.LINE_AA)
     return overlay
@@ -361,7 +385,7 @@ def main() -> int:
     parser.add_argument('--max-side', type=int, default=1600, help='窗口算法候选搜索最长边')
     parser.add_argument('--layout-backend', choices=('cpu', 'cuda'), default='cpu',
                         help='4+1 候选图像运算的后端，轮廓和几何拟合使用 CPU')
-    parser.add_argument('--pnp-config', type=Path, help='启用大窗相对机体定位并读取相机 YAML')
+    parser.add_argument('--pnp-config', type=Path, help='读取相机与目标配置，启用三维定位')
     parser.add_argument('--output-dir', type=Path, help='标注图片输出目录')
     parser.add_argument('--output-video', type=Path, help='逐帧处理本地录像并保存标注 MP4')
     parser.add_argument('--jsonl', type=Path, help='每个已处理帧的结果，文件须尚不存在')
