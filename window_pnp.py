@@ -24,10 +24,14 @@ class TargetPnP:
             self.K = np.asarray(camera['K'], dtype=np.float64)
             self.D = np.asarray(camera['D'], dtype=np.float64)
             self.target_mode = target.get('mode', 'window')
+            self.region_center_source = target.get('region_center_source', 'roof_obb')
             side = float(target['square_side_m'])
             if self.target_mode == 'nacelle_region':
-                size = np.array([target['nacelle_length_m'], target['nacelle_width_m']], dtype=np.float64)
-                center_uv = np.asarray(target['region_center_uv'], dtype=np.float64)
+                if self.region_center_source == 'roof_obb':
+                    size = np.array([target['nacelle_length_m'], target['nacelle_width_m']], dtype=np.float64)
+                    center_uv = np.asarray(target['region_center_uv'], dtype=np.float64)
+                elif self.region_center_source != 'windows':
+                    raise ValueError('target.region_center_source 须为 windows 或 roof_obb')
             elif self.target_mode != 'window':
                 raise ValueError('target.mode 须为 nacelle_region 或 window')
             origin_frd = np.asarray(extrinsics['camera_origin_body_frd_mm'], dtype=np.float64)
@@ -58,7 +62,7 @@ class TargetPnP:
         # 与布局检测器顺时针返回的四角对应，三维原点位于窗口中心。
         self.window_object_points = np.array([[-half, half, 0], [half, half, 0],
                                               [half, -half, 0], [-half, -half, 0]], dtype=np.float64)
-        if self.target_mode == 'nacelle_region':
+        if self.target_mode == 'nacelle_region' and self.region_center_source == 'roof_obb':
             if size.shape != (2,) or not np.isfinite(size).all() or not 0 < size[1] < size[0]:
                 raise ValueError('机舱尺寸须为有限正数，且 nacelle_length_m 大于 nacelle_width_m')
             if center_uv.shape != (2,) or not np.all((0 <= center_uv) & (center_uv <= 1)):
@@ -69,7 +73,7 @@ class TargetPnP:
                                             [half_length, half_width], [-half_length, half_width]])
             self.region_offset_m = (center_uv - .5) * size
 
-    def estimate(self, corners_xy, image_size_wh, *, window_corners_xy=None):
+    def estimate(self, corners_xy, image_size_wh, *, window_corners_xy=None, target_center_xy=None):
         region = self.target_mode == 'nacelle_region'
         result = {'status': 'unavailable', 'reason': 'nacelle_not_detected' if region else 'window_not_detected',
                   'xyz_body_frd_m': None, 'xyz_camera_m': None, 'reprojection_rmse_px': None}
@@ -77,6 +81,8 @@ class TargetPnP:
             result.update(target='nacelle_region', target_center_xy=None,
                           window_xyz_camera_m=None, window_xyz_body_frd_m=None,
                           window_reprojection_rmse_px=None)
+            if self.region_center_source == 'windows':
+                return self._estimate_window_rectangle(window_corners_xy, target_center_xy, image_size_wh, result)
         if corners_xy is None:
             return result
         if tuple(image_size_wh) != self.image_size_wh:
@@ -99,6 +105,32 @@ class TargetPnP:
         if window_pose['status'] != 'ok':
             return window_pose
         return self._estimate_region(corners, window_corners.mean(axis=0), window_pose, result)
+
+    def _estimate_window_rectangle(self, window_corners_xy, target_center_xy, image_size_wh, result):
+        result['target_center_source'] = 'windows'
+        center = np.asarray(target_center_xy, dtype=np.float64)
+        if (center.shape == (2,) and np.isfinite(center).all()
+                and np.all((0 <= center) & (center < np.asarray(image_size_wh)))):
+            result['target_center_xy'] = center.tolist()
+        if tuple(image_size_wh) != self.image_size_wh:
+            return {**result, 'reason': 'image_size_mismatch'}
+        if window_corners_xy is None:
+            return {**result, 'reason': 'window_not_detected'}
+        window_pose = self._estimate_window(window_corners_xy, result)
+        if window_pose['status'] != 'ok':
+            return window_pose
+        window_xyz = window_pose['xyz_camera_m']
+        result.update(window_xyz_camera_m=window_xyz, window_xyz_body_frd_m=window_pose['xyz_body_frd_m'],
+                      window_reprojection_rmse_px=window_pose['reprojection_rmse_px'])
+        if result['target_center_xy'] is None:
+            return {**result, 'reason': 'rectangle_center_unavailable'}
+        try:
+            normalized = cv2.undistortPoints(center.reshape(1, 1, 2), self.K, self.D).ravel()
+        except cv2.error:
+            return {**result, 'reason': 'pnp_failed'}
+        # 将目标像素的视线投到经过大窗中心的等深平面。
+        camera_xyz = np.array([normalized[0] * window_xyz[2], normalized[1] * window_xyz[2], window_xyz[2]])
+        return self._with_pose(result, camera_xyz)
 
     def _estimate_window(self, corners_xy, result):
         corners = np.ascontiguousarray(corners_xy, dtype=np.float64)
@@ -173,10 +205,10 @@ class TargetPnP:
                                window_xyz_body_frd_m=window_pose['xyz_body_frd_m'],
                                window_reprojection_rmse_px=window_pose['reprojection_rmse_px'])
 
-    def _with_pose(self, result, camera_xyz, error, **fields):
-        rmse = float(np.sqrt(np.mean(np.sum(error**2, axis=1))))
+    def _with_pose(self, result, camera_xyz, error=None, **fields):
+        rmse = None if error is None else float(np.sqrt(np.mean(np.sum(error**2, axis=1))))
         body_xyz = self.camera_to_frd @ camera_xyz + self.camera_origin_frd_m
-        if not np.isfinite(rmse) or not np.isfinite(body_xyz).all():
+        if (rmse is not None and not np.isfinite(rmse)) or not np.isfinite(body_xyz).all():
             return {**result, 'reason': 'pnp_failed'}
         return {**result, **fields, 'status': 'ok', 'reason': 'ok', 'xyz_body_frd_m': body_xyz.tolist(),
                 'xyz_camera_m': camera_xyz.tolist(), 'reprojection_rmse_px': rmse}

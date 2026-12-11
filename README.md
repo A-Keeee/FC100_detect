@@ -1,15 +1,17 @@
-# FC100 风机机舱 OBB 与 4+1 大窗定位
+# FC100 风机机舱 OBB 与大窗定位
 
-程序接收 BGR 图像。OpenCV CUDA 将图像按比例缩放，补边到 `960×960` 后交给 TensorRT。单类 YOLO11-OBB 模型定位机舱顶面，程序取置信度最高的旋转框，将其外接矩形向四周扩展 10%，裁出原图 ROI。窗口阶段在 ROI 中用四个基准小窗的相对位置确定大窗，再用原图轮廓拟合四角。布局搜索允许出现额外窗口，检出大窗需要四个基准小窗和大窗均有足够的图像证据。
+程序接收 BGR 图像。OpenCV CUDA 将图像按比例缩放，补边到 `960×960` 后交给 TensorRT。单类 YOLO11-OBB 模型定位机舱顶面，置信度阈值默认是 `0.25`，可通过 `--conf` 调整。程序将置信度最高的旋转框外接矩形向四周扩展 10%，裁出原图 ROI。
 
-OpenCV CUDA 负责 OBB 输入缩放。默认配置下，补边、4+1 布局、标注和当前的 FFmpeg 解码／编码在 CPU 侧执行。输出均为原图像素坐标。
+机舱 ROI 内优先匹配 4 小窗 + 1 大窗，再尝试靠近大窗的 2 小窗 + 1 大窗。没有可用机舱框时，直接在全图搜索 2+1。两处使用相同的三窗评分和歧义判定，命中后在原图拟合大窗四角。
+
+OpenCV CUDA 负责 OBB 输入缩放。默认配置下，补边、窗口布局搜索、标注和当前的 FFmpeg 解码／编码在 CPU 侧执行。输出均为原图像素坐标。
 
 ## 交接文件
 
 | 文件 | 用途 |
 | --- | --- |
 | `predict.py` | 图片、视频、相机流入口，提供 `FrameDetector` |
-| `layout.py`、`video_input.py` | 4+1 布局与最新帧取流 |
+| `layout.py`、`video_input.py` | 4+1、2+1 布局与最新帧取流 |
 | `window_pnp.py`、`camera_pnp.yaml` | 机舱指定区域和大窗的三维定位、相机标定参数 |
 | `export_engine.py` | 从 `models/best.pt` 导出目标设备的 TensorRT 引擎及 ONNX |
 | `tools/build_opencv.sh`、`run.sh` | 编译并加载本项目专用的 OpenCV CUDA |
@@ -115,9 +117,9 @@ def process_bgr_frame(frame_bgr):
 
 用 `./run.sh /path/to/your_program.py` 启动接入程序。`run.sh` 会将交接目录和 CUDA 版 OpenCV 加入该进程的加载路径。
 
-### 4+1 候选搜索的 CUDA 选项
+### 窗口候选搜索的 CUDA 选项
 
-`--layout-backend cuda` 用 OpenCV CUDA 计算机舱 ROI 的灰度、饱和度和八组阈值掩码。轮廓提取、四窗组合和原图角点的稳健拟合由 CPU 执行。此选项需要 `cudaimgproc` 和 `cudaarithm`，已包含在 `tools/build_opencv.sh` 中。已有早期编译版本时，运行该脚本更新。Python 接口可传 `FrameDetector(..., layout_backend='cuda')`。
+`--layout-backend cuda` 用 OpenCV CUDA 计算搜索区域的灰度、饱和度和八组阈值掩码。轮廓提取、布局匹配和原图角点的稳健拟合由 CPU 执行。此选项需要 `cudaimgproc` 和 `cudaarithm`，已包含在 `tools/build_opencv.sh` 中。已有早期编译版本时，运行该脚本更新。Python 接口可传 `FrameDetector(..., layout_backend='cuda')`。
 
 ```bash
 ./run.sh predict.py --weights models/nacelle_roof_fp16.engine \
@@ -127,13 +129,13 @@ def process_bgr_frame(frame_bgr):
 
 本机在同一个 OBB ROI 上交替计时。`test2.png` 的 ROI 为 `257×117`，布局阶段中位数为 CPU `4.25 ms`、CUDA `4.49 ms`。18 张留出帧的机舱 ROI 中位数为 CPU `7.28 ms`、CUDA `7.72 ms`。两个后端在 22 张留出帧上的命中、检出状态和大窗角点一致。默认使用耗时较低的 CPU 后端。
 
-### 机舱指定区域中心的三维坐标
+### 三窗矩形中心的三维坐标
 
-加入 `--pnp-config camera_pnp.yaml` 启用三维定位。大窗四角通过 `solvePnP` 给出大窗中心的相机深度，并确定机舱长轴的尾端。用顶面 OBB 四角、机舱尺寸 `9.65 × 4.45 m` 和区域比例拟合绿十字的视线。相机光轴近似垂直于顶面时，将顶面近似为通过大窗中心的等深平面，绿十字坐标由该视线与平面的交点给出。
+加入 `--pnp-config camera_pnp.yaml` 启用三维定位。大窗与近排两小窗的中心构成矩形的三个顶点。用近似直角确定对角关系，绿色 X 的交点位于大窗中心与对角小窗中心的中点。大窗四角通过 `solvePnP` 给出大窗中心的相机深度。相机光轴近似垂直于顶面时，将 X 交点的视线投到经过大窗中心的等深平面，得到目标的三维坐标。
 
-`target.region_center_uv: [0.56, 0.49]` 由参考图和顶面四角估读。`u` 从轮毂端向尾端，`v` 从上方看沿 `u` 方向的左边向右边，两个比例范围均为 `[0, 1]`。现场有实测位置时可直接更新这两个比例。两种模式的 `target.square_side_m` 均采用实物大窗边长 `0.50 m`。1:10 靶标的大窗和顶面分别填写 `0.05 m` 和 `0.965 × 0.445 m`。将 `target.mode` 设为 `window` 时直接输出大窗中心坐标。
+`target.square_side_m` 在实物配置中为 `0.50 m`，在 1:10 配置中为 `0.05 m`。两份配置使用 `target.mode: nacelle_region` 和 `target.region_center_source: windows`。将 `target.mode` 设为 `window` 可直接输出大窗中心坐标。已有 OBB 区域定位配置可继续用 `roof_obb` 来源及其机舱尺寸、区域比例字段。
 
-在本机启动 `test_video1.mp4` 的 1:10 回放。
+在本机启动 `down.mp4` 的 1:10 回放。
 
 ```bash
 cd /home/ake/SJTU/FC100/nacelle_obb_trt_pnp
@@ -142,26 +144,25 @@ conda activate yolo
 export FC100_CXX_RUNTIME=/usr/lib/x86_64-linux-gnu/libstdc++.so.6
 
 ./run.sh predict.py --weights models/nacelle_roof_fp16.engine \
-  --input test_video1.mp4 --pnp-config camera_pnp_test_1to10.yaml
+  --input down.mp4 --pnp-config camera_pnp_test_1to10.yaml
 ```
 
-无桌面会话时，加 `--no-display --jsonl "runs/test_video1_$(date +%Y%m%d_%H%M%S).jsonl"` 保存已处理帧的坐标。需要逐帧导出标注视频时，加 `--output-video "runs/test_video1_$(date +%Y%m%d_%H%M%S).mp4"`。实物输入使用 `--pnp-config camera_pnp.yaml`，并将 `--input` 改为相应的视频路径或 RTSP 地址。
+无桌面会话时，加 `--no-display --jsonl "runs/down_$(date +%Y%m%d_%H%M%S).jsonl"` 保存已处理帧的坐标。需要逐帧导出标注视频时，加 `--output-video "runs/down_$(date +%Y%m%d_%H%M%S).mp4"`。实物输入使用 `--pnp-config camera_pnp.yaml`，并将 `--input` 改为相应的视频路径或 RTSP 地址。
 
-标注图及实时预览用绿十字显示区域中心，同时在 `BODY FRD (m)` 下显示黄色 `HATCH` 和绿色 `CROSS` 两行 XYZ。图片模式在终端打印两组 PnP 坐标，视频可加 `--jsonl runs/新文件名.jsonl` 逐帧保存。Python 接口通过 `FrameDetector(..., pnp_config='camera_pnp.yaml').detect(frame)['pnp']` 读取。
+标注图及实时预览用绿色 X 显示矩形中心，同时在 `BODY FRD (m)` 下显示黄色 `HATCH` 和绿色 `TARGET` 两行 XYZ。图片模式在终端打印两组 PnP 坐标，视频可加 `--jsonl runs/新文件名.jsonl` 逐帧保存。Python 接口通过 `FrameDetector(..., pnp_config='camera_pnp.yaml').detect(frame)['pnp']` 读取。
 
 - `pnp.xyz_camera_m` 的三个分量依次为图像右、图像下、镜头前，原点在相机光心，单位为米。
-- 区域模式的 `pnp.xyz_body_frd_m` 和 `pnp.window_xyz_body_frd_m` 分别是绿十字和大窗的机体坐标。两组坐标均以机体几何中心为原点，按前、右、下的顺序排列，单位为米。当前安装外参下，相机坐标 `[Xc, Yc, Zc]` 转换为 `[0.29015 - Yc, Xc, 0.25078 + Zc]`。
-- `pnp.target_center_xy` 给出区域中心在原图上的投影。`pnp.reprojection_rmse_px` 在区域模式下是机舱 OBB 的图像拟合误差。
-- 区域模式的 `pnp.window_xyz_camera_m` 和 `pnp.window_reprojection_rmse_px` 给出大窗 PnP 的相机坐标与重投影误差。区域中心与大窗中心共用相机 Z 深度。
+- 区域模式的 `pnp.xyz_body_frd_m` 和 `pnp.window_xyz_body_frd_m` 分别是 X 交点和大窗的机体坐标。两组坐标均以机体几何中心为原点，按前、右、下的顺序排列，单位为米。当前安装外参下，相机坐标 `[Xc, Yc, Zc]` 转换为 `[0.29015 - Yc, Xc, 0.25078 + Zc]`。
+- `pnp.target_center_xy` 给出 X 交点在原图上的像素坐标，三窗匹配成功时即可绘制。三窗模式下 `pnp.reprojection_rmse_px` 为 `null`，大窗的相机坐标和重投影误差由 `pnp.window_xyz_camera_m` 与 `pnp.window_reprojection_rmse_px` 提供。X 交点与大窗中心共用相机 Z 深度。
 
-当前配置对应 `1920×1080` 原图。只有 `pnp.status == 'ok'` 时读取坐标。输入尺寸不符、机舱框超出画面、大窗未能提供有效深度或尾端方向无法确认时均返回 `null` 坐标，详见 `pnp.reason`。相机倾角越大，等深近似的偏差可能越大。更换相机或画面模式时，使用对应的标定与安装外参。 [OpenCV 相机投影模型](https://docs.opencv.org/4.13.0/d9/d0c/group__calib3d.html)
+当前配置对应 `1920×1080` 原图。只有 `pnp.status == 'ok'` 时读取目标三维坐标。输入尺寸不符或大窗未能提供有效深度时，查看 `pnp.reason`。相机倾角越大，等深近似的偏差可能越大。更换相机或画面模式时，使用对应的标定与安装外参。 [OpenCV 相机投影模型](https://docs.opencv.org/4.13.0/d9/d0c/group__calib3d.html)
 
 ## 输出约定
 
 - `frame_id` 从 0 开始，`image_size_wh` 是输入画面的宽、高。`method` 为 `layout`。
-- `nacelle.corners_xy` 是机舱 OBB 的四角，`nacelle.confidence` 是模型置信度。`roi_xywh` 是实际裁剪范围。
-- `detection.corners_xy` 是大窗四角，从原 ROI 中 `x+y` 最小的角点起按图像坐标顺时针排列。`detection.center_xy`、`bbox_xywh`、`support_window_boxes` 也用原图像素坐标。
-- `status` 为 `detected` 或 `not_detected`。缺机舱时 `nacelle` 为 `null`，布局或角点未通过时 `detection` 为 `null`，可查 `reason`。布局尺度重试成功时会记录 `window_retry_max_side`。
+- `nacelle.corners_xy` 是机舱 OBB 的四角，`nacelle.confidence` 是模型置信度。`roi_xywh` 是搜索范围，全图搜索时为 `[0, 0, 宽, 高]`。
+- `detection.layout_mode` 为 `4+1` 或 `2+1`。`detection.corners_xy` 是大窗四角，从 `x+y` 最小的角点起按图像坐标顺时针排列。`rectangle_small_centers_xy` 依次记录直角所在的小窗和大窗对角的小窗，`rectangle_center_xy` 记录 X 交点。窗口坐标均使用原图像素。
+- `status` 表示大窗的检测状态。缺机舱框时 `nacelle` 为 `null`。布局或角点未通过时 `detection` 为 `null`，可查 `reason`，全图搜索失败的原因可查 `window_search_reason`。布局尺度重试成功时会记录 `window_retry_max_side`。
 - `timing_ms` 中 `preprocess`、`inference` 和 `postprocess` 是 OBB 各阶段耗时，`total` 包含布局和角点拟合。进程结束时另报整次运行用时，包含模型加载和文件读写。
 
 ## 常见问题

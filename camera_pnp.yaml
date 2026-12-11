@@ -9,10 +9,7 @@ camera:
 
 target:
   mode: nacelle_region
-  nacelle_length_m: 9.65
-  nacelle_width_m: 4.45
-  # 由红圈参考图估读。[u, v] 从轮毂端左角起，u 朝尾部，v 从上方看沿 u 向右。
-  region_center_uv: [0.56, 0.49]
+  region_center_source: windows
   # 实物大窗边长，用于求机舱平面的深度。缩比测试填写靶标实测值。
   square_side_m: 0.50
 

@@ -1,4 +1,4 @@
-# test_video1.mp4 的 1:10 靶标，使用当前 1920×1080 相机标定。
+# down.mp4 和 test_video1.mp4 的 1:10 靶标，使用当前 1920×1080 相机标定。
 camera:
   image_size_wh: [1920, 1080]
   K:
@@ -9,9 +9,7 @@ camera:
 
 target:
   mode: nacelle_region
-  nacelle_length_m: 0.965
-  nacelle_width_m: 0.445
-  region_center_uv: [0.56, 0.49]
+  region_center_source: windows
   square_side_m: 0.05
 
 extrinsics:

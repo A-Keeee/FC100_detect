@@ -31,22 +31,17 @@ def load_hatch(max_side=1600, *, backend='cpu'):
         raise ValueError(f'无效的布局后端：{backend}')
     cuda_pixels = layout.CudaCandidatePixels() if backend == 'cuda' else None
 
-    def detect(image, *, frame_shape=None):
-        result = layout.detect(image, max_side, cuda_pixels=cuda_pixels)[0]
-        if frame_shape is None or result['status'] != 'not_detected':
-            return result
-
-        # 裁剪会改变候选小窗的采样尺度。布局法未检出时，在同一 ROI 上用
-        # 全图候选搜索的采样比例再试一次，角点拟合仍使用原始 ROI 像素。
-        roi_side = max(image.shape[:2])
-        frame_scale = min(1., max_side / max(frame_shape))
-        comparable_side = max(32, round(roi_side * frame_scale))
-        if comparable_side >= min(roi_side, max_side):
-            return result
-        retry = layout.detect(image, comparable_side, cuda_pixels=cuda_pixels)[0]
-        if retry['status'] == 'detected':
-            return {**retry, 'search_max_side': comparable_side}
-        return result
+    def detect(image, *, frame_shape=None, partial_only=False):
+        retry_side = None
+        if frame_shape is not None:
+            # ROI 搜索失败时可用全图的采样比例重试，角点仍在原始像素中拟合。
+            roi_side = max(image.shape[:2])
+            frame_scale = min(1., max_side / max(frame_shape))
+            comparable_side = max(32, round(roi_side * frame_scale))
+            if comparable_side < min(roi_side, max_side):
+                retry_side = comparable_side
+        return layout.detect(image, max_side, cuda_pixels=cuda_pixels, retry_max_side=retry_side,
+                             partial_only=partial_only)[0]
 
     return detect
 
@@ -145,21 +140,28 @@ def detect_frame(image, locate_roof, detect_hatch, padding=.10):
     result = {'status': 'not_detected', 'reason': 'nacelle_not_detected',
               'nacelle': None, 'roi_xywh': None, 'detection': None}
     roof = locate_roof(image)
-    if roof is None:
-        return result
-    points, confidence = roof
-    points = np.asarray(points, dtype=np.float64)
-    bounds = roi_bounds(points, image.shape, padding)
+    bounds = None
+    if roof is not None:
+        points, confidence = roof
+        points = np.asarray(points, dtype=np.float64)
+        bounds = roi_bounds(points, image.shape, padding)
+        if bounds is None:
+            result['reason'] = 'invalid_nacelle_roi'
+        else:
+            result['nacelle'] = {'corners_xy': points.round(2).tolist(), 'confidence': round(confidence, 6)}
     if bounds is None:
-        result['reason'] = 'invalid_nacelle_roi'
-        return result
-
-    x1, y1, x2, y2 = bounds
-    result['nacelle'] = {'corners_xy': points.round(2).tolist(), 'confidence': round(confidence, 6)}
+        height, width = image.shape[:2]
+        x1, y1, x2, y2 = 0, 0, width, height
+        hatch = detect_hatch(image, partial_only=True)
+    else:
+        x1, y1, x2, y2 = bounds
+        hatch = detect_hatch(image[y1:y2, x1:x2], frame_shape=image.shape[:2])
     result['roi_xywh'] = [x1, y1, x2 - x1, y2 - y1]
-    hatch = detect_hatch(image[y1:y2, x1:x2], frame_shape=image.shape[:2])
     result['status'] = hatch['status']
-    result['reason'] = hatch.get('reason', 'ok')
+    if bounds is not None or hatch['status'] == 'detected':
+        result['reason'] = hatch.get('reason', 'ok')
+    else:
+        result['window_search_reason'] = hatch['reason']
     if 'search_max_side' in hatch:
         result['window_retry_max_side'] = hatch['search_max_side']
     if hatch['detection'] is None:
@@ -167,7 +169,8 @@ def detect_frame(image, locate_roof, detect_hatch, padding=.10):
 
     detection = hatch['detection'].copy()
     origin = np.array([x1, y1])
-    for field in ('corners_xy', 'center_xy', 'support_window_boxes'):
+    for field in ('corners_xy', 'center_xy', 'support_window_boxes',
+                  'rectangle_small_centers_xy', 'rectangle_center_xy'):
         if field in detection:
             detection[field] = (np.asarray(detection[field]) + origin).round(2).tolist()
     x, y, width, height = detection['bbox_xywh']
@@ -204,7 +207,9 @@ class FrameDetector:
             if self.pnp.target_mode == 'nacelle_region':
                 roof = result['nacelle']
                 corners = roof['corners_xy'] if roof is not None else None
-                result['pnp'] = self.pnp.estimate(corners, image_size, window_corners_xy=window_corners)
+                center = window['rectangle_center_xy'] if window is not None else None
+                result['pnp'] = self.pnp.estimate(corners, image_size, window_corners_xy=window_corners,
+                                                  target_center_xy=center)
             else:
                 result['pnp'] = self.pnp.estimate(window_corners, image_size)
         self.last_timing_ms = {name: round(value, 3) for name, value in self.locate.last_speed.items()}
@@ -230,10 +235,12 @@ def annotate(image, result):
             cv2.circle(overlay, tuple(point), thickness, (0, 230, 255), -1, cv2.LINE_AA)
     pnp = result.get('pnp')
     if pnp is not None:
+        rectangle_target = pnp.get('target_center_source') == 'windows'
         center = pnp.get('target_center_xy')
         if center is not None:
             point = tuple(round(value) for value in center)
-            cv2.drawMarker(overlay, point, (0, 255, 0), cv2.MARKER_CROSS, 8 * thickness, thickness, cv2.LINE_AA)
+            marker = cv2.MARKER_TILTED_CROSS if rectangle_target else cv2.MARKER_CROSS
+            cv2.drawMarker(overlay, point, (0, 255, 0), marker, 8 * thickness, thickness, cv2.LINE_AA)
         rows = [('BODY FRD (m)', (245, 245, 245))]
         hatch_xyz = pnp.get('window_xyz_body_frd_m')
         target_xyz = pnp['xyz_body_frd_m']
@@ -241,11 +248,13 @@ def annotate(image, result):
             rows.append((f'HATCH   {format_xyz(hatch_xyz)}', (0, 230, 255)))
         if target_xyz is not None:
             if pnp.get('target') == 'nacelle_region':
-                rows.append((f'CROSS   {format_xyz(target_xyz)}', (0, 255, 0)))
+                label = 'TARGET' if rectangle_target else 'CROSS'
+                rows.append((f'{label}   {format_xyz(target_xyz)}', (0, 255, 0)))
             else:
                 rows.append((format_xyz(target_xyz), (245, 245, 245)))
         else:
             detail = {'window_not_detected': 'Window not detected',
+                      'rectangle_center_unavailable': 'Window rectangle unavailable',
                       'nacelle_not_detected': 'Nacelle not detected',
                       'nacelle_at_image_boundary': 'Nacelle at image boundary',
                       'tail_direction_unavailable': 'Tail direction unavailable',
@@ -380,11 +389,11 @@ def main() -> int:
     parser.add_argument('--weights', type=Path, required=True, help='本机生成的 TensorRT .engine')
     parser.add_argument('--input', required=True, help='图片、图片目录、视频、摄像头编号或视频流 URL')
     parser.add_argument('--device', default='0')
-    parser.add_argument('--conf', type=float, default=.25)
+    parser.add_argument('--conf', type=float, default=.25, help='YOLO 机舱顶面检测置信度阈值（默认 0.25）')
     parser.add_argument('--roi-padding', type=float, default=.10)
     parser.add_argument('--max-side', type=int, default=1600, help='窗口算法候选搜索最长边')
     parser.add_argument('--layout-backend', choices=('cpu', 'cuda'), default='cpu',
-                        help='4+1 候选图像运算的后端，轮廓和几何拟合使用 CPU')
+                        help='窗口候选图像运算的后端，轮廓和几何拟合使用 CPU')
     parser.add_argument('--pnp-config', type=Path, help='读取相机与目标配置，启用三维定位')
     parser.add_argument('--output-dir', type=Path, help='标注图片输出目录')
     parser.add_argument('--output-video', type=Path, help='逐帧处理本地录像并保存标注 MP4')
