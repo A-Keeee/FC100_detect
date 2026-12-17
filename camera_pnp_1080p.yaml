@@ -1,0 +1,30 @@
+camera:
+  # 1920x1080 相机内参（无畸变模型）。
+  image_size_wh: [1920, 1080]
+  K:
+    - [2112.9, 0, 960]
+    - [0, 2112.9, 540]
+    - [0, 0, 1]
+  D: [0.0, 0.0, 0.0, 0.0, 0.0]
+
+target:
+  # 地面缩比测试靶标实测尺寸为机舱 227 cm × 86 cm，大窗口边长 12 cm，以下单位为米。
+  # region_center_source: windows 以近侧两小窗与大窗围成的矩形中心作为目标点，不依赖机舱顶面边界。
+  mode: nacelle_region
+  region_center_source: windows
+  nacelle_length_m: 2.27
+  nacelle_width_m: 0.86
+  region_center_uv: [0.56, 0.49]
+  square_side_m: 0.12
+  # 切换真实风机前，按实测值更新 square_side_m（例如 0.50）并同步更新 PSDK「目标大窗边长」（例如 500 mm）；
+  # 若切回 roof_obb 模式，同时更新 nacelle_length_m 和 nacelle_width_m（例如 9.65、4.45）。
+
+extrinsics:
+  # 相机光学中心相对机体几何中心，机体 FRD（前、右、下），单位为毫米。
+  camera_origin_body_frd_mm: [430.0, 145.0, 250.78]
+  # OpenCV 相机系（图像右、图像下、镜头前）到机体 FRD 的轴变换。
+  # 镜头垂直朝下（pitch=-90°），画面上边朝机头（yaw=0°）。
+  camera_to_body_frd:
+    - [0, -1, 0]
+    - [1, 0, 0]
+    - [0, 0, 1]

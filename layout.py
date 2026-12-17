@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 THRESHOLDS = tuple(range(35, 176, 20))
+LOW_CONTRAST_THRESHOLDS = (*THRESHOLDS, 195, 215)
 # 从现有机舱照片量得的开口位置，以四小窗中心为原点、相邻小窗间距为单位。
 TARGET_LAYOUT_OFFSET = (2.30, .35)
 TARGET_LAYOUT_TOLERANCE = (.55, .25)
@@ -52,15 +53,15 @@ class CudaCandidatePixels:
         self.hsv_channels = []
         self.planes = cv2.cuda_GpuMat()
 
-    def __call__(self, image):
+    def __call__(self, image, gray_thresholds=THRESHOLDS):
         height, width = image.shape[:2]
-        self.planes.create(height * (1 + len(THRESHOLDS)), width, cv2.CV_8UC1)
+        self.planes.create(height * (1 + len(gray_thresholds)), width, cv2.CV_8UC1)
         gray = self.planes.rowRange(0, height)
         self.bgr.upload(image, self.stream)
         cv2.cuda.cvtColor(self.bgr, cv2.COLOR_BGR2GRAY, dst=gray, stream=self.stream)
         self.hsv = cv2.cuda.cvtColor(self.bgr, cv2.COLOR_BGR2HSV, dst=self.hsv, stream=self.stream)
         self.hsv_channels = cv2.cuda.split(self.hsv, dst=self.hsv_channels, stream=self.stream)
-        for index, threshold in enumerate(THRESHOLDS, start=1):
+        for index, threshold in enumerate(gray_thresholds, start=1):
             mask = self.planes.rowRange(index * height, (index + 1) * height)
             cv2.cuda.threshold(gray, threshold, 255, cv2.THRESH_BINARY_INV, dst=mask, stream=self.stream)
 
@@ -73,17 +74,18 @@ class CudaCandidatePixels:
 
 
 def extract_candidates(image: np.ndarray, max_area_fraction: float = .015, *,
-                       cuda_pixels=None, alternate_contours=None) -> list[Candidate]:
+                       cuda_pixels=None, alternate_contours=None,
+                       gray_thresholds=THRESHOLDS) -> list[Candidate]:
     """多灰度阈值提取暗区，用形状和周围白色机舱筛选，再合并重复候选。"""
     if cuda_pixels is None:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         saturation = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 1]
-        masks = (cv2.inRange(gray, 0, threshold) for threshold in THRESHOLDS)
+        masks = (cv2.inRange(gray, 0, threshold) for threshold in gray_thresholds)
     else:
-        gray, saturation, masks = cuda_pixels(image)
+        gray, saturation, masks = cuda_pixels(image, gray_thresholds)
     height, width = gray.shape
     found: list[Candidate] = []
-    for threshold, mask in zip(THRESHOLDS, masks):
+    for threshold, mask in zip(gray_thresholds, masks):
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for contour in contours:
             area = cv2.contourArea(contour)
@@ -351,7 +353,7 @@ def fit_contour_corners(contour: np.ndarray):
     }
 
 
-def refine_corners(image: np.ndarray, coarse_box: np.ndarray):
+def refine_corners(image: np.ndarray, coarse_box: np.ndarray, *, gray_thresholds=THRESHOLDS):
     """在原图局部重新分割开口，再从实测边缘求四个角点；失败时不使用框代替。"""
     center = coarse_box.mean(axis=0)
     lengths = np.linalg.norm(np.roll(coarse_box, -1, axis=0) - coarse_box, axis=1)
@@ -363,7 +365,7 @@ def refine_corners(image: np.ndarray, coarse_box: np.ndarray):
     origin = np.array([x1, y1])
     coarse_area = abs(float(cv2.contourArea(coarse_box.astype(np.float32))))
     alternates = []
-    candidates = extract_candidates(roi, .45, alternate_contours=alternates)
+    candidates = extract_candidates(roi, .45, alternate_contours=alternates, gray_thresholds=gray_thresholds)
     tried = set()
     # 大窗内的亮条可能让某档阈值的轮廓断开，先拟合原候选，再试同一开口的其它轮廓。
     for group in (candidates, alternates):
@@ -382,23 +384,23 @@ def refine_corners(image: np.ndarray, coarse_box: np.ndarray):
     return None
 
 
-def search_candidates(image, max_side, cuda_pixels):
+def search_candidates(image, max_side, cuda_pixels, *, gray_thresholds=THRESHOLDS):
     height, width = image.shape[:2]
     scale = min(1., max_side / max(height, width))
     small = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))),
                        interpolation=cv2.INTER_AREA) if scale < 1 else image.copy()
     factors = np.array([width / small.shape[1], height / small.shape[0]])
-    return extract_candidates(small, cuda_pixels=cuda_pixels), factors
+    return extract_candidates(small, cuda_pixels=cuda_pixels, gray_thresholds=gray_thresholds), factors
 
 
-def fit_detection(image, candidates, factors, *, layout_mode):
+def fit_detection(image, candidates, factors, *, layout_mode, gray_thresholds=THRESHOLDS):
     select = select_target if layout_mode == '4+1' else select_partial_target
     hypothesis = select(candidates)
     if hypothesis is None:
         return {'status': 'not_detected', 'reason': 'insufficient_or_ambiguous_layout_evidence',
                 'candidate_count': len(candidates), 'detection': None}
     score, target, group, diagnostics = hypothesis
-    refined = refine_corners(image, target.box * factors)
+    refined = refine_corners(image, target.box * factors, gray_thresholds=gray_thresholds)
     if refined is None:
         return {'status': 'not_detected', 'reason': 'corner_geometry_unresolved',
                 'candidate_count': len(candidates), 'detection': None}
@@ -436,7 +438,7 @@ def fit_detection(image, candidates, factors, *, layout_mode):
 
 
 def detect(image: np.ndarray, max_side: int = 1600, *, cuda_pixels=None,
-           retry_max_side=None, partial_only=False):
+           retry_max_side=None, partial_only=False, gray_thresholds=THRESHOLDS):
     search_sides = (max_side,) if retry_max_side is None else (max_side, retry_max_side)
     searches = {}
     failure = None
@@ -444,9 +446,10 @@ def detect(image: np.ndarray, max_side: int = 1600, *, cuda_pixels=None,
     for layout_mode in ('2+1',) if partial_only else ('4+1', '2+1'):
         for side in search_sides:
             if side not in searches:
-                searches[side] = search_candidates(image, side, cuda_pixels)
+                searches[side] = search_candidates(image, side, cuda_pixels, gray_thresholds=gray_thresholds)
             candidates, factors = searches[side]
-            result = fit_detection(image, candidates, factors, layout_mode=layout_mode)
+            result = fit_detection(image, candidates, factors, layout_mode=layout_mode,
+                                   gray_thresholds=gray_thresholds)
             if result['status'] == 'detected':
                 if side != max_side:
                     result['search_max_side'] = side

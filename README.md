@@ -2,7 +2,7 @@
 
 程序接收 BGR 图像。OpenCV CUDA 将图像按比例缩放，补边到 `960×960` 后交给 TensorRT。单类 YOLO11-OBB 模型定位机舱顶面，置信度阈值默认是 `0.25`，可通过 `--conf` 调整。程序将置信度最高的旋转框外接矩形向四周扩展 10%，裁出原图 ROI。
 
-机舱 ROI 内优先匹配 4 小窗 + 1 大窗，再尝试靠近大窗的 2 小窗 + 1 大窗。没有可用机舱框时，直接在全图搜索 2+1。两处使用相同的三窗评分和歧义判定，命中后在原图拟合大窗四角。
+机舱 ROI 内优先匹配 4 小窗 + 1 大窗，再尝试靠近大窗的 2 小窗 + 1 大窗。原有灰度分割用 35–175 的八档阈值。如果机舱 ROI 内没有通过窗布局和四角检查的结果，再加入 195、215 两档以识别较亮的窗。没有可用机舱框时，在全图使用原有阈值搜索 2+1。各路径沿用布局评分、歧义判定和原图四角拟合。
 
 OpenCV CUDA 负责 OBB 输入缩放。默认配置下，补边、窗口布局搜索、标注和当前的 FFmpeg 解码／编码在 CPU 侧执行。输出均为原图像素坐标。
 
@@ -119,7 +119,7 @@ def process_bgr_frame(frame_bgr):
 
 ### 窗口候选搜索的 CUDA 选项
 
-`--layout-backend cuda` 用 OpenCV CUDA 计算搜索区域的灰度、饱和度和八组阈值掩码。轮廓提取、布局匹配和原图角点的稳健拟合由 CPU 执行。此选项需要 `cudaimgproc` 和 `cudaarithm`，已包含在 `tools/build_opencv.sh` 中。已有早期编译版本时，运行该脚本更新。Python 接口可传 `FrameDetector(..., layout_backend='cuda')`。
+`--layout-backend cuda` 用 OpenCV CUDA 计算搜索区域的灰度、饱和度和阈值掩码。轮廓提取、布局匹配和原图角点的稳健拟合由 CPU 执行。此选项需要 `cudaimgproc` 和 `cudaarithm`，已包含在 `tools/build_opencv.sh` 中。已有早期编译版本时，运行该脚本更新。Python 接口可传 `FrameDetector(..., layout_backend='cuda')`。
 
 ```bash
 ./run.sh predict.py --weights models/nacelle_roof_fp16.engine \
@@ -157,12 +157,47 @@ export FC100_CXX_RUNTIME=/usr/lib/x86_64-linux-gnu/libstdc++.so.6
 
 当前配置对应 `1920×1080` 原图。只有 `pnp.status == 'ok'` 时读取目标三维坐标。输入尺寸不符或大窗未能提供有效深度时，查看 `pnp.reason`。相机倾角越大，等深近似的偏差可能越大。更换相机或画面模式时，使用对应的标定与安装外参。 [OpenCV 相机投影模型](https://docs.opencv.org/4.13.0/d9/d0c/group__calib3d.html)
 
+### 方向参考与窗 PnP 输出
+
+飞控侧可查阅报文字段、切换示例和收包验收步骤。[方向参考与 PnP 对接说明](guidance_integration.md)
+
+使用三窗矩形中心标定时，视频预览和标注 MP4 会显示方向参考或当帧窗位姿。方向参考的黄色箭头从相机主点指向机舱框中心，主点周围的圆表示居中范围。左上角显示方向分量 `F`、`R`，以及当前偏差 `OFFSET` 和居中阈值 `LIMIT`，两者的单位都是原图像素。进入居中范围后，圈变绿并显示 `CENTERED`。当帧窗 PnP 有效时，立即显示绿色 X 和 XYZ。
+
+```bash
+./run.sh predict.py --weights models/nacelle_roof_fp16.engine \
+  --input 20-12.mp4 --pnp-config camera_pnp_test_1to10.yaml
+```
+
+上面的命令使用缩比配置演示方向参考。用 `--jsonl` 保存逐帧检测结果，同时加 `--guidance` 可在 JSONL 中查看与预览一致的方向和 PnP 输出。实时发送用 `--guidance-udp HOST:PORT`，该选项也会启用 JSONL 的方向和 PnP 输出。每个 UDP 包为一条 JSON，飞控接收端默认使用 `127.0.0.1:14560`。使用与分辨率、变焦和安装朝向匹配的相机标定，并保持光轴朝下、画面上沿与机头朝向对齐。
+
+- **当帧 PnP 有效。** 立即发布当帧的 `xyz_body_frd_m`，同时设置 `guidance_mode=pnp` 和 `pnp_ok=true`。单帧通过矩形中心坐标、正向下分量和大窗重投影 RMSE ≤ 8 px 的检查，就满足发布条件。
+- **当帧 PnP 无效，最近 10 帧至少 3 帧检出窗。** 暂停方向箭头，预览显示 `Window confirmed, waiting for PnP`。输出为 `guidance_mode=unavailable`，方向和 XYZ 都为空。
+- **当帧 PnP 无效，最近 10 帧检出少于 3 帧。** 有可用机舱框时输出 `guidance_mode=direction_only`。 `motion_hint_fr` 为机头参考系下无量纲的 `[前, 右]` 单位向量，居中半径为机舱框短边的 50%。框中心进入居中范围时输出 `[0, 0]`。飞控侧决定速度和是否运动。
+
+最近 10 帧按源视频序号计算并包含当前帧。例如当前帧号为 100，统计 91 到 100 帧内的 `window_detected=true`。跳过的帧不增加检出数，重复和乱序帧直接丢弃。实时画面超过 500 ms 未更新或视频结束时，清空统计并发送 `stream_ok=false`。
+
+回放实物视频并逐帧保存结果。缩比靶标 `down.mp4` 改用 `camera_pnp_test_1to10.yaml`。
+
+```bash
+./run.sh predict.py --weights models/nacelle_roof_fp16.engine \
+  --input 20-12.mp4 --pnp-config camera_pnp.yaml --guidance --no-display \
+  --output-video "runs/20-12-guidance-$(date +%Y%m%d_%H%M%S).mp4" \
+  --jsonl "runs/20-12-guidance-$(date +%Y%m%d_%H%M%S).jsonl"
+```
+
+向同机接收端发布相机画面。若用于本地回环验收，可把 `--input 0` 换成录像路径，按录像帧率取帧。
+
+```bash
+./run.sh predict.py --weights models/nacelle_roof_fp16.engine \
+  --input 0 --pnp-config camera_pnp.yaml --no-display --guidance-udp 127.0.0.1:14560
+```
+
 ## 输出约定
 
 - `frame_id` 从 0 开始，`image_size_wh` 是输入画面的宽、高。`method` 为 `layout`。
 - `nacelle.corners_xy` 是机舱 OBB 的四角，`nacelle.confidence` 是模型置信度。`roi_xywh` 是搜索范围，全图搜索时为 `[0, 0, 宽, 高]`。
 - `detection.layout_mode` 为 `4+1` 或 `2+1`。`detection.corners_xy` 是大窗四角，从 `x+y` 最小的角点起按图像坐标顺时针排列。`rectangle_small_centers_xy` 依次记录直角所在的小窗和大窗对角的小窗，`rectangle_center_xy` 记录 X 交点。窗口坐标均使用原图像素。
-- `status` 表示大窗的检测状态。缺机舱框时 `nacelle` 为 `null`。布局或角点未通过时 `detection` 为 `null`，可查 `reason`，全图搜索失败的原因可查 `window_search_reason`。布局尺度重试成功时会记录 `window_retry_max_side`。
+- `status` 表示大窗的检测状态。缺机舱框时 `nacelle` 为 `null`。布局或角点未通过时 `detection` 为 `null`，可查 `reason`，全图搜索失败的原因可查 `window_search_reason`。布局尺度重试成功时会记录 `window_retry_max_side`。使用放宽的灰度阈值找到窗时会记录 `window_gray_max=215`。
 - `timing_ms` 中 `preprocess`、`inference` 和 `postprocess` 是 OBB 各阶段耗时，`total` 包含布局和角点拟合。进程结束时另报整次运行用时，包含模型加载和文件读写。
 
 ## 常见问题

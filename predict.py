@@ -7,18 +7,20 @@ import json
 import math
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 from contextlib import closing, nullcontext
 from pathlib import Path
-from time import perf_counter
+from time import monotonic, perf_counter
 
 import cv2
 import numpy as np
 
 import layout
 import video_input
+from guidance import Guidance
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -40,8 +42,15 @@ def load_hatch(max_side=1600, *, backend='cpu'):
             comparable_side = max(32, round(roi_side * frame_scale))
             if comparable_side < min(roi_side, max_side):
                 retry_side = comparable_side
-        return layout.detect(image, max_side, cuda_pixels=cuda_pixels, retry_max_side=retry_side,
-                             partial_only=partial_only)[0]
+        result, _, _ = layout.detect(image, max_side, cuda_pixels=cuda_pixels, retry_max_side=retry_side,
+                                     partial_only=partial_only)
+        if frame_shape is not None and result['detection'] is None:
+            # 远距离窗的灰度可能被亮屋面抬高，只在已有机舱框内放宽灰度分割。
+            retry, _, _ = layout.detect(image, max_side, cuda_pixels=cuda_pixels, retry_max_side=retry_side,
+                                        partial_only=partial_only, gray_thresholds=layout.LOW_CONTRAST_THRESHOLDS)
+            if retry['detection'] is not None:
+                return {**retry, 'window_gray_max': layout.LOW_CONTRAST_THRESHOLDS[-1]}
+        return result
 
     return detect
 
@@ -164,6 +173,8 @@ def detect_frame(image, locate_roof, detect_hatch, padding=.10):
         result['window_search_reason'] = hatch['reason']
     if 'search_max_side' in hatch:
         result['window_retry_max_side'] = hatch['search_max_side']
+    if 'window_gray_max' in hatch:
+        result['window_gray_max'] = hatch['window_gray_max']
     if hatch['detection'] is None:
         return result
 
@@ -222,12 +233,33 @@ def format_xyz(xyz):
     return f'X {x:+.2f}   Y {y:+.2f}   Z {z:+.2f}'
 
 
-def annotate(image, result):
+def annotate(image, result, *, principal_point=None):
     overlay = image.copy()
     thickness = max(2, round(max(image.shape[:2]) / 650))
+    guidance_mode = result.get('guidance_mode')
+    direction_color = (0, 230, 255)
+    centering = None
     if result['nacelle']:
         points = np.rint(result['nacelle']['corners_xy']).astype(np.int32)
         cv2.polylines(overlay, [points], True, (0, 0, 255), thickness, cv2.LINE_AA)
+        if guidance_mode == 'direction_only' and principal_point is not None:
+            centering = Guidance.centering_geometry(result['nacelle'], principal_point)
+        if centering is not None:
+            center, offset_px, limit_px = centering
+            origin = tuple(np.rint(principal_point).astype(int))
+            target = tuple(np.rint(center).astype(int))
+            if offset_px > limit_px:
+                tip = min(.35, 10 * thickness / max(1., math.dist(origin, target)))
+                for color, weight in (((22, 22, 22), thickness + 4), (direction_color, thickness)):
+                    cv2.arrowedLine(overlay, origin, target, color, weight, cv2.LINE_AA, tipLength=tip)
+                cv2.circle(overlay, target, thickness + 2, direction_color, cv2.FILLED, cv2.LINE_AA)
+            else:
+                direction_color = (80, 235, 90)
+            radius = max(1, round(limit_px))
+            cv2.circle(overlay, origin, radius, (22, 22, 22), thickness + 3, cv2.LINE_AA)
+            cv2.circle(overlay, origin, radius, direction_color, thickness, cv2.LINE_AA)
+            cv2.drawMarker(overlay, origin, direction_color, cv2.MARKER_CROSS,
+                           7 * thickness, thickness, cv2.LINE_AA)
     if result['detection']:
         points = np.rint(result['detection']['corners_xy']).astype(np.int32)
         cv2.polylines(overlay, [points], True, (0, 230, 255), max(1, thickness - 1), cv2.LINE_AA)
@@ -237,7 +269,7 @@ def annotate(image, result):
     if pnp is not None:
         rectangle_target = pnp.get('target_center_source') == 'windows'
         center = pnp.get('target_center_xy')
-        if center is not None:
+        if center is not None and guidance_mode in (None, 'pnp'):
             point = tuple(round(value) for value in center)
             marker = cv2.MARKER_TILTED_CROSS if rectangle_target else cv2.MARKER_CROSS
             cv2.drawMarker(overlay, point, (0, 255, 0), marker, 8 * thickness, thickness, cv2.LINE_AA)
@@ -252,8 +284,16 @@ def annotate(image, result):
                 rows.append((f'{label}   {format_xyz(target_xyz)}', (0, 255, 0)))
             else:
                 rows.append((format_xyz(target_xyz), (245, 245, 245)))
+        elif guidance_mode == 'direction_only':
+            forward, right = result['motion_hint_fr']
+            label = f'DIRECTION   F {forward:+.2f}   R {right:+.2f}' if forward or right else 'CENTERED'
+            rows = [(label, direction_color)]
+            if centering is not None:
+                rows.append((f'OFFSET {offset_px:.1f} px   LIMIT {limit_px:.1f} px', (245, 245, 245)))
         else:
             detail = {'window_not_detected': 'Window not detected',
+                      'awaiting_current_window_pnp': 'Window confirmed, waiting for PnP',
+                      'frame_stale': 'Frame stale',
                       'rectangle_center_unavailable': 'Window rectangle unavailable',
                       'nacelle_not_detected': 'Nacelle not detected',
                       'nacelle_at_image_boundary': 'Nacelle at image boundary',
@@ -275,15 +315,34 @@ def annotate(image, result):
     return overlay
 
 
-def record_frame(frame_id, frame, detector, log, image_name=None):
+def record_frame(frame_id, frame, detector, log, image_name=None, *, guidance=None,
+                 captured_at=None, publish=None, realtime=False, log_guidance=True):
     result = detector.detect(frame)
-    record = {'frame_id': frame_id, 'image_size_wh': list(frame.shape[1::-1]),
+    image_size = frame.shape[1::-1]
+    record = {'frame_id': frame_id, 'image_size_wh': list(image_size),
               'method': 'layout', **result, 'timing_ms': detector.last_timing_ms}
     if image_name is not None:
         record['source_image'] = image_name
+    display_record = record
+    if guidance is not None:
+        packet = guidance.update(frame_id, captured_at, monotonic() if realtime else captured_at,
+                                 result, image_size)
+        if packet is None:
+            return None
+        display_record = {**record, **packet}
+        if not packet['pnp_ok']:
+            pnp = dict(result['pnp'], status='unavailable', reason=packet['pnp_reason'])
+            for field in ('xyz_body_frd_m', 'xyz_camera_m', 'window_xyz_body_frd_m',
+                          'window_xyz_camera_m', 'reprojection_rmse_px', 'window_reprojection_rmse_px'):
+                if field in pnp:
+                    pnp[field] = None
+            display_record['pnp'] = pnp
+        if publish is not None:
+            publish(packet)
     if log is not None:
-        log.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + '\n')
-    return record
+        log.write(json.dumps(display_record if log_guidance else record,
+                             ensure_ascii=False, allow_nan=False) + '\n')
+    return display_record
 
 
 def run_images(images, detector, args, log):
@@ -308,31 +367,51 @@ def run_images(images, detector, args, log):
             print(json.dumps({'pnp': result['pnp']}, ensure_ascii=False, allow_nan=False))
 
 
-def run_stream(source, live, detector, args, log):
+def run_stream(source, live, detector, args, log, *, guidance=None, publish=None):
     count = roofs = windows = 0
     preview = None if args.no_display else video_input.Preview()
+    principal_point = guidance.calibration.K[:2, 2] if guidance is not None else None
     try:
-        with closing(video_input.latest_frames(source, live=live)) as frames:
+        with closing(video_input.latest_frames(source, live=live, with_timestamp=guidance is not None)) as frames:
             for entry in frames:
                 if entry is not None:
-                    frame_id, frame = entry
-                    result = record_frame(frame_id, frame, detector, log)
+                    frame_id, frame = entry[:2]
+                    captured_at = entry[2] if guidance is not None else None
+                    result = record_frame(frame_id, frame, detector, log, guidance=guidance,
+                                          captured_at=captured_at, publish=publish, realtime=True,
+                                          log_guidance=args.guidance or publish is not None)
+                    if result is None:
+                        continue
                     count += 1
                     roofs += result['nacelle'] is not None
                     windows += result['status'] == 'detected'
                     if preview is not None:
-                        preview.show(annotate(frame, result))
+                        preview.show(annotate(frame, result, principal_point=principal_point))
+                elif guidance is not None:
+                    expired = guidance.expire(monotonic())
+                    if expired is not None:
+                        if publish is not None:
+                            publish(expired)
+                        if preview is not None:
+                            blank = np.zeros_like(frame)
+                            cv2.putText(blank, 'Frame stale', (25, 55), cv2.FONT_HERSHEY_SIMPLEX,
+                                        1., (245, 245, 245), 2, cv2.LINE_AA)
+                            preview.show(blank)
                 if preview is not None and preview.should_stop():
                     break
     except KeyboardInterrupt:
         pass
     finally:
+        if guidance is not None and publish is not None:
+            expired = guidance.expire(monotonic(), force=True)
+            if expired is not None:
+                publish(expired)
         if preview is not None:
             preview.close()
     print(f'处理 {count} 帧，机舱检出 {roofs} 帧，窗口检出 {windows} 帧')
 
 
-def export_video(source, target, detector, log):
+def export_video(source, target, detector, log, *, guidance=None, log_guidance=True):
     ffmpeg = shutil.which('ffmpeg')
     if ffmpeg is None:
         raise RuntimeError('保存 MP4 需要 FFmpeg')
@@ -341,6 +420,7 @@ def export_video(source, target, detector, log):
     target.parent.mkdir(parents=True, exist_ok=True)
     capture = cv2.VideoCapture(source)
     count = roofs = windows = 0
+    principal_point = guidance.calibration.K[:2, 2] if guidance is not None else None
     try:
         ok, frame = capture.read()
         if not ok or frame is None:
@@ -367,8 +447,10 @@ def export_video(source, target, detector, log):
                     while ok and frame is not None:
                         if frame.shape[:2] != (height, width):
                             raise RuntimeError('输入视频中途改变了分辨率')
-                        result = record_frame(count, frame, detector, log)
-                        pipe.write(memoryview(annotate(frame, result)).cast('B'))
+                        result = record_frame(count, frame, detector, log, guidance=guidance,
+                                              captured_at=count / fps, log_guidance=log_guidance)
+                        overlay = annotate(frame, result, principal_point=principal_point)
+                        pipe.write(memoryview(overlay).cast('B'))
                         count += 1
                         roofs += result['nacelle'] is not None
                         windows += result['status'] == 'detected'
@@ -395,6 +477,9 @@ def main() -> int:
     parser.add_argument('--layout-backend', choices=('cpu', 'cuda'), default='cpu',
                         help='窗口候选图像运算的后端，轮廓和几何拟合使用 CPU')
     parser.add_argument('--pnp-config', type=Path, help='读取相机与目标配置，启用三维定位')
+    parser.add_argument('--guidance', action='store_true', help='视频逐帧输出有效窗 PnP，按最近 10 帧检出情况提供方向参考')
+    parser.add_argument('--guidance-udp', metavar='HOST:PORT',
+                        help='实时发送方向/PnP JSON，启用 --guidance')
     parser.add_argument('--output-dir', type=Path, help='标注图片输出目录')
     parser.add_argument('--output-video', type=Path, help='逐帧处理本地录像并保存标注 MP4')
     parser.add_argument('--jsonl', type=Path, help='每个已处理帧的结果，文件须尚不存在')
@@ -421,6 +506,13 @@ def main() -> int:
         else:
             parser.error(f'找不到输入：{path}')
     output_video = args.output_video.expanduser().resolve() if args.output_video is not None else None
+    guidance_enabled = args.guidance or args.guidance_udp is not None
+    if guidance_enabled and (images or args.pnp_config is None):
+        parser.error('方向引导需要视频输入和 --pnp-config')
+    if args.guidance_udp is not None:
+        host, _, port = args.guidance_udp.rpartition(':')
+        if output_video is not None or not host or not port.isdecimal() or not 1 <= int(port) <= 65535:
+            parser.error('--guidance-udp 需要 IPv4 HOST:PORT 和实时处理模式')
     if output_video is not None:
         if images or live:
             parser.error('--output-video 用于本地视频文件')
@@ -439,6 +531,9 @@ def main() -> int:
         detector = FrameDetector(args.weights, device=args.device, confidence=args.conf,
                                  roi_padding=args.roi_padding, max_side=args.max_side,
                                  layout_backend=args.layout_backend, pnp_config=args.pnp_config)
+        show_guidance = (not images and (not args.no_display or output_video is not None)
+                         and Guidance.supports(detector.pnp))
+        guidance = Guidance(detector.pnp) if guidance_enabled or show_guidance else None
         if args.jsonl is not None:
             path = args.jsonl.expanduser().resolve()
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -452,9 +547,21 @@ def main() -> int:
             if images:
                 run_images(images, detector, args, log)
             elif output_video is not None:
-                export_video(source, output_video, detector, log)
+                export_video(source, output_video, detector, log, guidance=guidance, log_guidance=args.guidance)
+            elif args.guidance_udp is not None:
+                destination = (socket.gethostbyname(host), int(port))
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                    sender.setblocking(False)
+
+                    def publish(packet):
+                        try:
+                            sender.sendto(json.dumps(packet, allow_nan=False).encode(), destination)
+                        except BlockingIOError:
+                            pass  # 实时输出保留下一帧，不为旧包排队。
+
+                    run_stream(source, live, detector, args, log, guidance=guidance, publish=publish)
             else:
-                run_stream(source, live, detector, args, log)
+                run_stream(source, live, detector, args, log, guidance=guidance)
         predictor = detector.locate.model.predictor
         if predictor is not None:
             print(f'OpenCV {cv2.__version__} CUDA resize {predictor.cuda_resizes} 次，'

@@ -15,7 +15,7 @@ import cv2
 WINDOW = 'FC100 Hatch Stream'
 
 
-def read_frames(source: int | str, live: bool, stop: Event):
+def read_frames(source: int | str, live: bool, stop: Event, *, with_timestamp=False):
     capture = cv2.VideoCapture()
     try:
         if isinstance(source, str) and '://' in source:
@@ -53,13 +53,13 @@ def read_frames(source: int | str, live: bool, stop: Event):
                 deadline = playback_start + frame_id * frame_interval
                 if stop.wait(deadline - monotonic()):
                     return
-            yield frame_id, frame
+            yield (frame_id, frame, monotonic()) if with_timestamp else (frame_id, frame)
             frame_id += 1
     finally:
         capture.release()
 
 
-def latest_frames(source: int | str, *, live: bool):
+def latest_frames(source: int | str, *, live: bool, with_timestamp=False):
     """持续读取输入，只保留最新一帧供检测使用。"""
     changed = Condition()
     stop = Event()
@@ -70,7 +70,7 @@ def latest_frames(source: int | str, *, live: bool):
     def capture_frames():
         nonlocal latest, finished, failure
         try:
-            with closing(read_frames(source, live=live, stop=stop)) as frames:
+            with closing(read_frames(source, live=live, stop=stop, with_timestamp=with_timestamp)) as frames:
                 for entry in frames:
                     with changed:
                         latest = entry
