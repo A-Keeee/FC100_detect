@@ -39,6 +39,26 @@ class Candidate:
         return self.white * self.extent * self.contrast
 
 
+class FrameSearch:
+    """One frame only. Extend each scale/patch with the two extra thresholds on retry."""
+
+    def __init__(self, factory, threads):
+        self.factory = factory
+        self.threads = threads
+        self.searches = {}
+
+    def extract(self, image, key, thresholds, alternates=None):
+        if key not in self.searches:
+            if image.strides[1:] != (3, 1) or image.strides[0] < image.shape[1] * 3:
+                image = np.ascontiguousarray(image)
+            refine = alternates is not None
+            self.searches[key] = self.factory(image, .45 if refine else .015, self.threads, refine)
+        candidates, extra = self.searches[key].extract(thresholds)
+        if alternates is not None:
+            alternates.extend(Candidate(*row) for row in extra)
+        return [Candidate(*row) for row in candidates]
+
+
 class CudaCandidatePixels:
     """为 CPU 轮廓搜索生成灰度、饱和度和一组阈值掩码。"""
 
@@ -142,16 +162,43 @@ def extract_candidates(image: np.ndarray, max_area_fraction: float = .015, *,
     return sorted(found, key=lambda item: item.area, reverse=True)
 
 
+def peer_groups(candidates, *, partial):
+    """保持候选顺序，分块计算面积和对比度条件，避免在 Python 中对所有候选两两遍历。"""
+    eligible = [c for c in candidates if c.white > .70 and c.contrast > 35
+                and (c.extent >= .68 if partial else c.extent > .78)]
+    if len(eligible) < (2 if partial else 4):
+        return
+    if len(candidates) < 16:
+        for target in candidates:
+            cutoff = .60 * target.contrast
+            peers = [c for c in eligible if .27 < c.area / target.area < .82 and c.contrast > cutoff
+                     and 1.5 * target.short < np.linalg.norm(c.center - target.center) < 16 * target.long]
+            yield target, peers
+        return
+
+    areas = np.array([c.area for c in eligible])
+    contrasts = np.array([c.contrast for c in eligible])
+    centers = np.array([c.center for c in eligible])
+    for start in range(0, len(candidates), 128):
+        group = candidates[start:start + 128]
+        ratio = areas / np.array([c.area for c in group])[:, None]
+        cutoff = np.array([.60 * c.contrast for c in group])[:, None]
+        rows, cols = np.nonzero((.27 < ratio) & (ratio < .82) & (contrasts > cutoff))
+        origin = np.array([c.center for c in group])
+        distance = np.linalg.norm(centers[cols] - origin[rows], axis=1)
+        near = np.array([1.5 * c.short for c in group])
+        far = np.array([16 * c.long for c in group])
+        keep = (near[rows] < distance) & (distance < far[rows])
+        groups = [[] for _ in group]
+        for row, col in zip(rows[keep], cols[keep]):
+            groups[row].append(eligible[col])
+        yield from zip(group, groups)
+
+
 def select_target(candidates: list[Candidate]):
     """从所有候选中匹配固定布局，允许图像旋转和额外窗口。"""
     hypotheses = []
-    for target in candidates:
-        peers = [other for other in candidates if other is not target
-                 and .27 < other.area / target.area < .82
-                 and other.contrast > max(35, .60 * target.contrast)
-                 and other.white > .70 and other.extent > .78
-                 and 1.5 * target.short < np.linalg.norm(other.center - target.center)
-                 < 16 * target.long]
+    for target, peers in peer_groups(candidates, partial=False):
         best_match = None
         for group in itertools.combinations(peers, 4):
             points = np.array([item.center for item in group], dtype=np.float32)
@@ -233,13 +280,7 @@ def near_row_geometry(target_center, small_centers):
 def select_partial_target(candidates: list[Candidate]):
     """匹配大窗及与之构成矩形的近排两小窗。"""
     hypotheses = []
-    for target in candidates:
-        peers = [other for other in candidates if other is not target
-                 and .27 < other.area / target.area < .82
-                 and other.contrast > max(35, .60 * target.contrast)
-                 and other.white > .70 and other.extent >= .68
-                 and 1.5 * target.short < np.linalg.norm(other.center - target.center)
-                 < 16 * target.long]
+    for target, peers in peer_groups(candidates, partial=True):
         for first, second in itertools.combinations(peers, 2):
             mean_area = (first.area + second.area) / 2
             area_cv = abs(first.area - second.area) / (2 * mean_area)
@@ -270,13 +311,13 @@ def fit_contour_corners(contour: np.ndarray):
     """轮廓四边形初值 + 四条独立直线拟合求交，不要求直角或对边平行。"""
     # 将简化轮廓均匀采样，避免 fitLine 被长短不一的轮廓段端点误导。
     points = contour.reshape(-1, 2).astype(np.float32)
-    dense = []
-    for start, end in zip(points, np.roll(points, -1, axis=0)):
-        count = max(1, int(math.ceil(float(np.linalg.norm(end - start)))))
-        dense.append(start + (end - start) * np.arange(count)[:, None] / count)
-    if not dense:
+    if not len(points):
         return None
-    dense = np.concatenate(dense).astype(np.float32)
+    delta = np.roll(points, -1, axis=0) - points
+    counts = np.maximum(1, np.ceil(np.linalg.norm(delta, axis=1)).astype(np.intp))
+    segments = np.repeat(np.arange(len(points)), counts)
+    steps = np.arange(len(segments)) - (np.cumsum(counts) - counts)[segments]
+    dense = (points[segments] + delta[segments] * steps[:, None] / counts[segments, None]).astype(np.float32)
     if cv2.contourArea(dense, oriented=True) < 0:
         dense = dense[::-1].copy()
 
@@ -353,7 +394,7 @@ def fit_contour_corners(contour: np.ndarray):
     }
 
 
-def refine_corners(image: np.ndarray, coarse_box: np.ndarray, *, gray_thresholds=THRESHOLDS):
+def refine_corners(image: np.ndarray, coarse_box: np.ndarray, *, gray_thresholds=THRESHOLDS, search=None):
     """在原图局部重新分割开口，再从实测边缘求四个角点；失败时不使用框代替。"""
     center = coarse_box.mean(axis=0)
     lengths = np.linalg.norm(np.roll(coarse_box, -1, axis=0) - coarse_box, axis=1)
@@ -365,7 +406,10 @@ def refine_corners(image: np.ndarray, coarse_box: np.ndarray, *, gray_thresholds
     origin = np.array([x1, y1])
     coarse_area = abs(float(cv2.contourArea(coarse_box.astype(np.float32))))
     alternates = []
-    candidates = extract_candidates(roi, .45, alternate_contours=alternates, gray_thresholds=gray_thresholds)
+    if search is None:
+        candidates = extract_candidates(roi, .45, alternate_contours=alternates, gray_thresholds=gray_thresholds)
+    else:
+        candidates = search.extract(roi, (x1, y1, x2, y2), gray_thresholds, alternates)
     tried = set()
     # 大窗内的亮条可能让某档阈值的轮廓断开，先拟合原候选，再试同一开口的其它轮廓。
     for group in (candidates, alternates):
@@ -384,23 +428,27 @@ def refine_corners(image: np.ndarray, coarse_box: np.ndarray, *, gray_thresholds
     return None
 
 
-def search_candidates(image, max_side, cuda_pixels, *, gray_thresholds=THRESHOLDS):
+def search_candidates(image, max_side, cuda_pixels, *, gray_thresholds=THRESHOLDS, search=None):
     height, width = image.shape[:2]
     scale = min(1., max_side / max(height, width))
-    small = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))),
-                       interpolation=cv2.INTER_AREA) if scale < 1 else image.copy()
-    factors = np.array([width / small.shape[1], height / small.shape[0]])
+    size = max(1, round(width * scale)), max(1, round(height * scale))
+    factors = np.array([width / size[0], height / size[1]])
+    small = image
+    if scale < 1 and (search is None or size not in search.searches):
+        small = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+    if search is not None:
+        return search.extract(small, size, gray_thresholds), factors
     return extract_candidates(small, cuda_pixels=cuda_pixels, gray_thresholds=gray_thresholds), factors
 
 
-def fit_detection(image, candidates, factors, *, layout_mode, gray_thresholds=THRESHOLDS):
+def fit_detection(image, candidates, factors, *, layout_mode, gray_thresholds=THRESHOLDS, search=None):
     select = select_target if layout_mode == '4+1' else select_partial_target
     hypothesis = select(candidates)
     if hypothesis is None:
         return {'status': 'not_detected', 'reason': 'insufficient_or_ambiguous_layout_evidence',
                 'candidate_count': len(candidates), 'detection': None}
     score, target, group, diagnostics = hypothesis
-    refined = refine_corners(image, target.box * factors, gray_thresholds=gray_thresholds)
+    refined = refine_corners(image, target.box * factors, gray_thresholds=gray_thresholds, search=search)
     if refined is None:
         return {'status': 'not_detected', 'reason': 'corner_geometry_unresolved',
                 'candidate_count': len(candidates), 'detection': None}
@@ -438,7 +486,7 @@ def fit_detection(image, candidates, factors, *, layout_mode, gray_thresholds=TH
 
 
 def detect(image: np.ndarray, max_side: int = 1600, *, cuda_pixels=None,
-           retry_max_side=None, partial_only=False, gray_thresholds=THRESHOLDS):
+           retry_max_side=None, partial_only=False, gray_thresholds=THRESHOLDS, search=None):
     search_sides = (max_side,) if retry_max_side is None else (max_side, retry_max_side)
     searches = {}
     failure = None
@@ -446,10 +494,11 @@ def detect(image: np.ndarray, max_side: int = 1600, *, cuda_pixels=None,
     for layout_mode in ('2+1',) if partial_only else ('4+1', '2+1'):
         for side in search_sides:
             if side not in searches:
-                searches[side] = search_candidates(image, side, cuda_pixels, gray_thresholds=gray_thresholds)
+                searches[side] = search_candidates(image, side, cuda_pixels, gray_thresholds=gray_thresholds,
+                                                   search=search)
             candidates, factors = searches[side]
             result = fit_detection(image, candidates, factors, layout_mode=layout_mode,
-                                   gray_thresholds=gray_thresholds)
+                                   gray_thresholds=gray_thresholds, search=search)
             if result['status'] == 'detected':
                 if side != max_side:
                     result['search_max_side'] = side

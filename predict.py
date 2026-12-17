@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from contextlib import closing, nullcontext
 from pathlib import Path
 from time import monotonic, perf_counter
@@ -32,8 +33,17 @@ def load_hatch(max_side=1600, *, backend='cpu'):
     if backend not in ('cpu', 'cuda'):
         raise ValueError(f'无效的布局后端：{backend}')
     cuda_pixels = layout.CudaCandidatePixels() if backend == 'cuda' else None
+    factory = None
+    if backend == 'cpu' and os.environ.get('FC100_BACKEND') == 'jetson' and os.getenv('FC100_FAST_LAYOUT', '1') == '1':
+        try:
+            from _jetson_layout import Search
+            factory = Search
+            threads = int(os.getenv('FC100_LAYOUT_THREADS', '8'))
+        except ImportError as error:
+            print(f'窗口扩展不可用，回退 Python 实现：{error}', file=sys.stderr)
 
     def detect(image, *, frame_shape=None, partial_only=False):
+        search = layout.FrameSearch(factory, threads) if factory is not None else None
         retry_side = None
         if frame_shape is not None:
             # ROI 搜索失败时可用全图的采样比例重试，角点仍在原始像素中拟合。
@@ -43,11 +53,12 @@ def load_hatch(max_side=1600, *, backend='cpu'):
             if comparable_side < min(roi_side, max_side):
                 retry_side = comparable_side
         result, _, _ = layout.detect(image, max_side, cuda_pixels=cuda_pixels, retry_max_side=retry_side,
-                                     partial_only=partial_only)
+                                     partial_only=partial_only, search=search)
         if frame_shape is not None and result['detection'] is None:
             # 远距离窗的灰度可能被亮屋面抬高，只在已有机舱框内放宽灰度分割。
             retry, _, _ = layout.detect(image, max_side, cuda_pixels=cuda_pixels, retry_max_side=retry_side,
-                                        partial_only=partial_only, gray_thresholds=layout.LOW_CONTRAST_THRESHOLDS)
+                                        partial_only=partial_only, gray_thresholds=layout.LOW_CONTRAST_THRESHOLDS,
+                                        search=search)
             if retry['detection'] is not None:
                 return {**retry, 'window_gray_max': layout.LOW_CONTRAST_THRESHOLDS[-1]}
         return result
@@ -117,6 +128,11 @@ class RoofLocator:
                             max_det=1, verbose=False, save=False, predictor=CudaOBBPredictor)
         self.last_speed = {}
         self.tensorrt_version = tensorrt.__version__
+        self.opencv_version = cv2.__version__
+
+    @property
+    def cuda_resizes(self):
+        return getattr(self.model.predictor, 'cuda_resizes', 0)
 
     def __call__(self, image):
         prediction = self.model.predict(image, **self.options)[0]
@@ -146,9 +162,12 @@ def roi_bounds(points, image_shape, padding):
 
 def detect_frame(image, locate_roof, detect_hatch, padding=.10):
     """返回机舱框、ROI 和窗口结果，所有位置均为原图像素。"""
+    return detect_from_roof(image, locate_roof(image), detect_hatch, padding)
+
+
+def detect_from_roof(image, roof, detect_hatch, padding):
     result = {'status': 'not_detected', 'reason': 'nacelle_not_detected',
               'nacelle': None, 'roi_xywh': None, 'detection': None}
-    roof = locate_roof(image)
     bounds = None
     if roof is not None:
         points, confidence = roof
@@ -200,7 +219,12 @@ class FrameDetector:
             from window_pnp import TargetPnP
 
             self.pnp = TargetPnP(pnp_config)
-        self.locate = RoofLocator(weights, device, confidence)
+        self.jetson = os.environ.get('FC100_BACKEND') == 'jetson'
+        if self.jetson:
+            from jetson_backend import load_locator
+            self.locate = load_locator(weights, device, confidence)
+        else:
+            self.locate = RoofLocator(weights, device, confidence)
         self.hatch = load_hatch(max_side, backend=layout_backend)
         self.roi_padding = roi_padding
         self.last_timing_ms = {}
@@ -209,8 +233,19 @@ class FrameDetector:
         if (not isinstance(frame_bgr, np.ndarray) or frame_bgr.dtype != np.uint8
                 or frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3 or not frame_bgr.size):
             raise ValueError('输入须为非空 H×W×3 uint8 BGR 图像')
+        result, self.last_timing_ms = self.finish(frame_bgr, self.predict_roof(frame_bgr))
+        return result
+
+    def predict_roof(self, frame_bgr):
         start = perf_counter()
-        result = detect_frame(frame_bgr, self.locate, self.hatch, self.roi_padding)
+        roof = self.locate(frame_bgr)
+        return roof, self.locate.last_speed.copy(), (perf_counter() - start) * 1000
+
+    def finish(self, frame_bgr, prediction):
+        roof, timings, roof_ms = prediction
+        start = perf_counter()
+        result = detect_from_roof(frame_bgr, roof, self.hatch, self.roi_padding)
+        layout_done = perf_counter()
         if self.pnp is not None:
             window = result['detection']
             window_corners = window['corners_xy'] if window is not None else None
@@ -223,9 +258,12 @@ class FrameDetector:
                                                   target_center_xy=center)
             else:
                 result['pnp'] = self.pnp.estimate(window_corners, image_size)
-        self.last_timing_ms = {name: round(value, 3) for name, value in self.locate.last_speed.items()}
-        self.last_timing_ms['total'] = round((perf_counter() - start) * 1000, 3)
-        return result
+        end = perf_counter()
+        timing_ms = {name: round(value, 3) for name, value in timings.items()}
+        timing_ms.update(layout=round((layout_done - start) * 1000, 3),
+                         pnp=round((end - layout_done) * 1000, 3),
+                         total=round(roof_ms + (end - start) * 1000, 3))
+        return result, timing_ms
 
 
 def format_xyz(xyz):
@@ -233,8 +271,23 @@ def format_xyz(xyz):
     return f'X {x:+.2f}   Y {y:+.2f}   Z {z:+.2f}'
 
 
-def annotate(image, result, *, principal_point=None):
-    overlay = image.copy()
+class ProcessingFPS:
+    """按最近约一秒实际完成的帧数计速，跳过的源帧不计入。"""
+
+    def __init__(self):
+        self.times = deque([perf_counter()])
+
+    def tick(self):
+        now = perf_counter()
+        self.times.append(now)
+        while len(self.times) > 2 and self.times[1] <= now - 1:
+            self.times.popleft()
+        elapsed = now - self.times[0]
+        return (len(self.times) - 1) / elapsed if elapsed > 0 else 0.
+
+
+def annotate(image, result, *, principal_point=None, fps=None, inplace=False):
+    overlay = image if inplace else image.copy()
     thickness = max(2, round(max(image.shape[:2]) / 650))
     guidance_mode = result.get('guidance_mode')
     direction_color = (0, 230, 255)
@@ -266,6 +319,12 @@ def annotate(image, result, *, principal_point=None):
         for point in points:
             cv2.circle(overlay, tuple(point), thickness, (0, 230, 255), -1, cv2.LINE_AA)
     pnp = result.get('pnp')
+    height, width = overlay.shape[:2]
+    scale = max(.35, min(width / 1400, height / 770))
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    weight = max(1, round(scale * 2))
+    padding = max(4, round(scale * 10))
+    line_height = round(scale * 34)
     if pnp is not None:
         rectangle_target = pnp.get('target_center_source') == 'windows'
         center = pnp.get('target_center_xy')
@@ -300,24 +359,29 @@ def annotate(image, result, *, principal_point=None):
                       'tail_direction_unavailable': 'Tail direction unavailable',
                       'image_size_mismatch': 'Calibration size mismatch'}.get(pnp['reason'], 'PnP unavailable')
             rows.append((detail, (245, 245, 245)))
-        height, width = overlay.shape[:2]
-        scale = max(.35, min(width / 1400, height / 770))
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        weight = max(1, round(scale * 2))
-        padding = max(4, round(scale * 10))
-        line_height = round(scale * 34)
         text_width = max(cv2.getTextSize(line, font, scale, weight)[0][0] for line, _ in rows)
         cv2.rectangle(overlay, (padding, padding), (3 * padding + text_width, 3 * padding + len(rows) * line_height),
                       (26, 24, 22), cv2.FILLED)
         for row, (line, color) in enumerate(rows, start=1):
             cv2.putText(overlay, line, (2 * padding, 2 * padding + row * line_height),
                         font, scale, color, weight, cv2.LINE_AA)
+    if fps is not None:
+        label = f'FPS: {fps:.1f}'
+        text_width = cv2.getTextSize(label, font, scale, weight)[0][0]
+        x = width - 2 * padding - text_width
+        cv2.rectangle(overlay, (x - padding, padding), (width - padding, 3 * padding + line_height),
+                      (26, 24, 22), cv2.FILLED)
+        cv2.putText(overlay, label, (x, padding + line_height), font, scale,
+                    (0, 255, 0), weight, cv2.LINE_AA)
     return overlay
 
 
 def record_frame(frame_id, frame, detector, log, image_name=None, *, guidance=None,
-                 captured_at=None, publish=None, realtime=False, log_guidance=True):
-    result = detector.detect(frame)
+                 captured_at=None, publish=None, realtime=False, log_guidance=True, completed=None):
+    if completed is None:
+        result = detector.detect(frame)
+    else:
+        result, detector.last_timing_ms = completed
     image_size = frame.shape[1::-1]
     record = {'frame_id': frame_id, 'image_size_wh': list(image_size),
               'method': 'layout', **result, 'timing_ms': detector.last_timing_ms}
@@ -368,25 +432,40 @@ def run_images(images, detector, args, log):
 
 
 def run_stream(source, live, detector, args, log, *, guidance=None, publish=None):
-    count = roofs = windows = 0
+    count = roofs = windows = poses = 0
+    stale = 0
+    timings = deque(maxlen=10000)
     preview = None if args.no_display else video_input.Preview()
+    rate = ProcessingFPS()
     principal_point = guidance.calibration.K[:2, 2] if guidance is not None else None
+    start = perf_counter()
     try:
-        with closing(video_input.latest_frames(source, live=live, with_timestamp=guidance is not None)) as frames:
+        pipeline = detector.jetson and os.getenv('FC100_PIPELINE', '1') == '1'
+        if pipeline:
+            stream = video_input.latest_detections(source, live, detector.predict_roof, detector.finish,
+                                                   async_display=os.getenv('FC100_ASYNC_DISPLAY') == '1')
+        else:
+            stream = video_input.latest_frames(source, live=live, with_timestamp=True)
+        with closing(stream) as frames:
             for entry in frames:
                 if entry is not None:
-                    frame_id, frame = entry[:2]
-                    captured_at = entry[2] if guidance is not None else None
+                    frame_id, frame, captured_at = entry[:3]
                     result = record_frame(frame_id, frame, detector, log, guidance=guidance,
                                           captured_at=captured_at, publish=publish, realtime=True,
+                                          completed=entry[3] if pipeline else None,
                                           log_guidance=args.guidance or publish is not None)
                     if result is None:
                         continue
                     count += 1
                     roofs += result['nacelle'] is not None
                     windows += result['status'] == 'detected'
+                    poses += result.get('pnp_ok', result.get('pnp', {}).get('status') == 'ok')
+                    stale += result.get('pnp_reason') == 'frame_stale'
+                    ready = monotonic()
                     if preview is not None:
-                        preview.show(annotate(frame, result, principal_point=principal_point))
+                        # VideoCapture.read() gives this stage its own frame after detection.
+                        preview.show(annotate(frame, result, principal_point=principal_point,
+                                              fps=rate.tick(), inplace=True))
                 elif guidance is not None:
                     expired = guidance.expire(monotonic())
                     if expired is not None:
@@ -397,7 +476,13 @@ def run_stream(source, live, detector, args, log, *, guidance=None, publish=None
                             cv2.putText(blank, 'Frame stale', (25, 55), cv2.FONT_HERSHEY_SIMPLEX,
                                         1., (245, 245, 245), 2, cv2.LINE_AA)
                             preview.show(blank)
-                if preview is not None and preview.should_stop():
+                stopped = preview is not None and preview.should_stop()
+                if entry is not None:
+                    end = monotonic()
+                    ms = detector.last_timing_ms
+                    timings.append((ms['inference'], ms['layout'], ms['pnp'], ms['total'],
+                                    (end - ready) * 1000, (end - captured_at) * 1000))
+                if stopped:
                     break
     except KeyboardInterrupt:
         pass
@@ -408,7 +493,16 @@ def run_stream(source, live, detector, args, log, *, guidance=None, publish=None
                 publish(expired)
         if preview is not None:
             preview.close()
-    print(f'处理 {count} 帧，机舱检出 {roofs} 帧，窗口检出 {windows} 帧')
+    elapsed = perf_counter() - start
+    pnp_summary = f'，有效 PnP {poses} 帧' if detector.pnp is not None else ''
+    print(f'处理 {count} 帧，机舱检出 {roofs} 帧，窗口检出 {windows} 帧{pnp_summary}')
+    if timings:
+        print(f'播放 {elapsed:.2f} 秒，实际处理 {count / elapsed:.2f} FPS，过期 {stale} 帧')
+        labels = ('推理', '窗口', 'PnP', '整帧检测', '预览', '采集至显示')
+        stats = np.asarray(timings)
+        print(f'最近 {len(stats)} 帧平均/P95 (ms)：' + '，'.join(
+            f'{name} {avg:.2f}/{p95:.2f}' for name, avg, p95 in
+            zip(labels, stats.mean(axis=0), np.percentile(stats, 95, axis=0))))
 
 
 def export_video(source, target, detector, log, *, guidance=None, log_guidance=True):
@@ -444,12 +538,13 @@ def export_video(source, target, detector, log, *, guidance=None, log_guidance=T
             with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
                 assert encoder.stdin is not None
                 with encoder.stdin as pipe:
+                    rate = ProcessingFPS()
                     while ok and frame is not None:
                         if frame.shape[:2] != (height, width):
                             raise RuntimeError('输入视频中途改变了分辨率')
                         result = record_frame(count, frame, detector, log, guidance=guidance,
                                               captured_at=count / fps, log_guidance=log_guidance)
-                        overlay = annotate(frame, result, principal_point=principal_point)
+                        overlay = annotate(frame, result, principal_point=principal_point, fps=rate.tick())
                         pipe.write(memoryview(overlay).cast('B'))
                         count += 1
                         roofs += result['nacelle'] is not None
@@ -562,11 +657,9 @@ def main() -> int:
                     run_stream(source, live, detector, args, log, guidance=guidance, publish=publish)
             else:
                 run_stream(source, live, detector, args, log, guidance=guidance)
-        predictor = detector.locate.model.predictor
-        if predictor is not None:
-            print(f'OpenCV {cv2.__version__} CUDA resize {predictor.cuda_resizes} 次，'
-                  f'TensorRT {detector.locate.tensorrt_version}，布局后端 {args.layout_backend}，'
-                  f'总耗时 {perf_counter() - start:.2f} 秒')
+        print(f'OpenCV {detector.locate.opencv_version} CUDA resize {detector.locate.cuda_resizes} 次，'
+              f'TensorRT {detector.locate.tensorrt_version}，布局后端 {args.layout_backend}，'
+              f'总耗时 {perf_counter() - start:.2f} 秒')
     except (OSError, ImportError, RuntimeError, ValueError, cv2.error) as error:
         print(f'运行失败：{error}', file=sys.stderr)
         return 1

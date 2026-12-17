@@ -61,6 +61,42 @@ def read_frames(source: int | str, live: bool, stop: Event, *, with_timestamp=Fa
 
 def latest_frames(source: int | str, *, live: bool, with_timestamp=False):
     """持续读取输入，只保留最新一帧供检测使用。"""
+    return _latest(lambda stop: read_frames(source, live, stop, with_timestamp=with_timestamp),
+                   join_timeout=1)
+
+
+def latest_predictions(source, live, predict):
+    """推理只读最新帧。帧号、图像、采集时间和机舱结果一起交给窗口检测。"""
+    def infer(stop):
+        with closing(latest_frames(source, live=live, with_timestamp=True)) as frames:
+            for entry in frames:
+                if stop.is_set():
+                    return
+                if entry is not None:
+                    yield (*entry, predict(entry[1]))
+
+    # 退出时等待当前推理完成，避免 TensorRT 上下文仍在使用时被释放。
+    return _latest(infer, join_timeout=None)
+
+
+def latest_detections(source, live, predict, finish, *, async_display=False):
+    """默认主线程完成窗口识别和显示。可选择将窗口识别与显示重叠。"""
+    def detect(stop):
+        with closing(latest_predictions(source, live, predict)) as predictions:
+            for entry in predictions:
+                if stop.is_set():
+                    return
+                if entry is not None:
+                    seq, frame, timestamp, roof = entry
+                    yield seq, frame, timestamp, finish(frame, roof)
+                elif not async_display:
+                    yield None
+
+    return _latest(detect, join_timeout=None) if async_display else detect(Event())
+
+
+def _latest(producer, *, join_timeout):
+    """单槽缓冲，消费者变慢时覆盖未取走的旧数据。"""
     changed = Condition()
     stop = Event()
     latest = None
@@ -70,7 +106,7 @@ def latest_frames(source: int | str, *, live: bool, with_timestamp=False):
     def capture_frames():
         nonlocal latest, finished, failure
         try:
-            with closing(read_frames(source, live=live, stop=stop, with_timestamp=with_timestamp)) as frames:
+            with closing(producer(stop)) as frames:
                 for entry in frames:
                     with changed:
                         latest = entry
@@ -103,7 +139,7 @@ def latest_frames(source: int | str, *, live: bool, with_timestamp=False):
     finally:
         stop.set()
         # 由读取线程释放设备，避免 VideoCapture.read() 与 release() 并发。
-        worker.join(timeout=1)
+        worker.join(timeout=join_timeout)
 
 
 class Preview:
@@ -114,7 +150,14 @@ class Preview:
         self.window_open = False
         self.player = None
         self.size = None
-        if not cv2.currentUIFramework():
+        if hasattr(cv2, 'currentUIFramework'):
+            has_gui = bool(cv2.currentUIFramework())
+        else:
+            # OpenCV 4.5 on Jetson has GTK but lacks currentUIFramework().
+            gui = next((line.split(':', 1)[1].strip() for line in cv2.getBuildInformation().splitlines()
+                        if line.strip().startswith('GUI:')), '')
+            has_gui = gui not in ('', 'NONE', 'NO')
+        if not has_gui:
             self.ffplay = shutil.which('ffplay')
             if self.ffplay is None:
                 raise RuntimeError('当前 OpenCV 无图形后端，请安装 FFplay 或使用 --no-display / --output-video')
